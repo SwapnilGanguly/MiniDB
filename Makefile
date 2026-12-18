@@ -2,7 +2,7 @@
 CC = gcc
 
 # Compiler flags
-CFLAGS = -Wall -Wextra -Werror -std=c11 -g
+CFLAGS = -Wall -Wextra -Werror -std=c11 -g -Iinclude
 
 # Directories
 SRC_DIR = src
