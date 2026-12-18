@@ -1,0 +1,17 @@
+# Compiled files
+build/
+*.o
+*.out
+
+# Database files
+data/*.db
+data/*.db-journal
+data/*.db-wal
+
+# Runtime logs
+logs/*.log
+
+# Editor files
+.vscode/
+.idea/
+*.swp
