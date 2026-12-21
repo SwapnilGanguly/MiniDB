@@ -171,6 +171,7 @@ int slotted_page_set_slot(
 
 /*
  * Inserts a record into the slotted page.
+ * Reuses deleted slots whenever possible.
  * Returns the assigned slot ID, or -1 on failure.
  */
 int slotted_page_insert(
@@ -193,59 +194,145 @@ int slotted_page_insert(
     uint16_t free_end =
         slotted_page_get_free_space_end(page);
 
-    /* Check whether the page metadata is valid */
+    /* Validate page metadata */
     if (free_start < PAGE_HEADER_SIZE ||
         free_end > MINIDB_PAGE_SIZE ||
-        free_start > free_end) {
+        free_start > free_end ||
+        free_start != PAGE_HEADER_SIZE + num_slots * SLOT_SIZE) {
         return -1;
     }
 
     /*
-     * Calculate the space required:
-     * Record length + one new slot entry.
+     * STEP 1:
+     * Search for a deleted slot.
      */
-    uint32_t required_space = (uint32_t)record_length + SLOT_SIZE;
+    int reusable_slot_id = -1;
+
+    for (uint16_t i = 0; i < num_slots; i++) {
+
+        Slot slot;
+
+        if (slotted_page_get_slot(page, i, &slot) != 0) {
+            return -1;
+        }
+
+        if (slot.length == 0) {
+            reusable_slot_id = i;
+            break;
+        }
+    }
+
+    /*
+     * STEP 2:
+     * Calculate required space.
+     */
+    uint32_t required_space = record_length;
+
+    if (reusable_slot_id == -1) {
+        required_space += SLOT_SIZE;
+    }
 
     uint32_t available_space = free_end - free_start;
 
     if (required_space > available_space) {
-        printf("Not enough space in the page.\n");
+        printf("Not enough contiguous free space.\n");
         return -1;
     }
 
-    /* Calculate where the record will be stored */
+    /*
+     * STEP 3:
+     * Calculate record position.
+     */
     uint16_t new_record_offset = free_end - record_length;
 
-    /* Copy record into the page */
+    /*
+     * STEP 4:
+     * Copy record into the page.
+     */
     memcpy(
         &page->data[new_record_offset],
         record,
         record_length
     );
 
-    /* Create a new slot entry */
+    /*
+     * STEP 5:
+     * Create slot metadata.
+     */
     Slot new_slot;
 
     new_slot.offset = new_record_offset;
     new_slot.length = record_length;
 
-    /* Store the slot in the directory */
-    uint16_t slot_id = num_slots;
+    uint16_t slot_id;
 
-    uint16_t slot_offset =
-        PAGE_HEADER_SIZE + (slot_id * SLOT_SIZE);
+    if (reusable_slot_id != -1) {
 
-    write_uint16(&page->data[slot_offset], new_slot.offset);
+        /*
+         * CASE 1:
+         * Reuse an existing deleted slot.
+         */
+        slot_id = (uint16_t)reusable_slot_id;
 
-    write_uint16(&page->data[slot_offset + 2], new_slot.length);
+        if (slotted_page_set_slot(
+                page,
+                slot_id,
+                &new_slot
+            ) != 0) {
+            return -1;
+        }
 
-    /* Update page header */
-    slotted_page_set_header(
-        page,
-        num_slots + 1,
-        free_start + SLOT_SIZE,
-        new_record_offset
-    );
+        printf("Reusing deleted slot ID: %u\n", slot_id);
+
+        /*
+         * Slot count and directory boundary
+         * remain unchanged.
+         */
+        slotted_page_set_header(
+            page,
+            num_slots,
+            free_start,
+            new_record_offset
+        );
+
+    } else {
+
+        /*
+         * CASE 2:
+         * Allocate a completely new slot.
+         */
+        slot_id = num_slots;
+
+        uint16_t slot_offset =
+            PAGE_HEADER_SIZE + slot_id * SLOT_SIZE;
+
+        /*
+         * IMPORTANT:
+         * Write directly into the next directory position.
+         *
+         * slotted_page_set_slot() only updates
+         * existing slots, so it cannot be used here.
+         */
+        write_uint16(
+            &page->data[slot_offset],
+            new_slot.offset
+        );
+
+        write_uint16(
+            &page->data[slot_offset + 2],
+            new_slot.length
+        );
+
+        /*
+         * Increase slot count and directory boundary.
+         */
+        slotted_page_set_header(
+            page,
+            num_slots + 1,
+            free_start + SLOT_SIZE,
+            new_record_offset
+        );
+    }
 
     printf("Record inserted successfully. Slot ID: %u\n", slot_id);
 
@@ -289,6 +376,146 @@ int slotted_page_get_record(
     memcpy(buffer, &page->data[slot.offset], slot.length);
 
     *record_length = slot.length;
+
+    return 0;
+}
+
+/*
+ * Deletes a record using its slot ID.
+ */
+int slotted_page_delete(
+    SlottedPage *page,
+    uint16_t slot_id
+) {
+
+    /* Validate input */
+    if (page == NULL) {
+        return -1;
+    }
+
+    /* Retrieve the slot metadata */
+    Slot slot;
+
+    if (slotted_page_get_slot(page, slot_id, &slot) != 0) {
+        return -1;
+    }
+
+    /* Check whether the slot is already deleted */
+    if (slot.length == 0) {
+        return -1;
+    }
+
+    /*
+     * Mark the slot as deleted.
+     * We use length = 0 as the deletion marker.
+     */
+    slot.offset = 0;
+    slot.length = 0;
+
+    /* Update the slot directory */
+    if (slotted_page_set_slot(page, slot_id, &slot) != 0) {
+        return -1;
+    }
+
+    printf("Record deleted successfully. Slot ID: %u\n", slot_id);
+
+    return 0;
+}
+
+int slotted_page_compact(SlottedPage *page) {
+    if (page == NULL) {
+        return -1;
+    }
+
+    uint16_t num_slots = slotted_page_get_num_slots(page);
+    uint16_t free_start = slotted_page_get_free_space_start(page);
+    uint16_t old_free_end = slotted_page_get_free_space_end(page);
+
+    // Validate the page boundaries and slot directory.
+    if (free_start < PAGE_HEADER_SIZE ||
+        free_start > old_free_end ||
+        old_free_end > MINIDB_PAGE_SIZE ||
+        free_start != PAGE_HEADER_SIZE + num_slots * SLOT_SIZE) {
+        return -1;
+    }
+
+    // Calculate the total space occupied by active records.
+    uint32_t total_record_bytes = 0;
+
+    for (uint16_t i = 0; i < num_slots; i++) {
+        Slot slot;
+
+        if (slotted_page_get_slot(page, i, &slot) != 0) {
+            return -1;
+        }
+
+        // A zero-length record represents a deleted slot.
+        if (slot.length == 0) {
+            continue;
+        }
+
+        // Validate the record's location.
+        if (slot.offset < old_free_end ||
+            (uint32_t)slot.offset + slot.length > MINIDB_PAGE_SIZE) {
+            return -1;
+        }
+
+        total_record_bytes += slot.length;
+    }
+
+    // Ensure all active records can fit in the page.
+    if (total_record_bytes >
+        (uint32_t)(MINIDB_PAGE_SIZE - free_start)) {
+        return -1;
+    }
+
+    // Preserve the original page to avoid overwriting records
+    // that have not yet been moved.
+    unsigned char original[MINIDB_PAGE_SIZE];
+    memcpy(original, page->data, MINIDB_PAGE_SIZE);
+
+    uint16_t new_free_end = MINIDB_PAGE_SIZE;
+
+    // Move all active records toward the end of the page.
+    for (uint16_t i = 0; i < num_slots; i++) {
+        Slot slot;
+
+        if (slotted_page_get_slot(page, i, &slot) != 0) {
+            return -1;
+        }
+
+        // Skip deleted records.
+        if (slot.length == 0) {
+            continue;
+        }
+
+        new_free_end -= slot.length;
+
+        // Copy the record from the original page.
+        memcpy(
+            &page->data[new_free_end],
+            &original[slot.offset],
+            slot.length
+        );
+
+        // Update the slot with its new offset.
+        slot.offset = new_free_end;
+
+        if (slotted_page_set_slot(page, i, &slot) != 0) {
+            return -1;
+        }
+    }
+
+    // Update page metadata.
+    // The number of slots and slot directory size remain unchanged.
+    slotted_page_set_header(
+        page,
+        num_slots,
+        free_start,
+        new_free_end
+    );
+
+    printf("Page compaction completed successfully.\n");
 
     return 0;
 }

@@ -83,4 +83,15 @@ int slotted_page_get_record(
     uint16_t *record_length
 );
 
+/*
+ * Deletes a record using its slot ID.
+ * Returns 0 on success, or -1 on failure.
+ */
+int slotted_page_delete(
+    SlottedPage *page,
+    uint16_t slot_id
+);
+
+int slotted_page_compact(SlottedPage *page);
+
 #endif
