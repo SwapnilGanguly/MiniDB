@@ -94,4 +94,5 @@ int slotted_page_delete(
 
 int slotted_page_compact(SlottedPage *page);
 
+int slotted_page_validate(const SlottedPage *page);
 #endif

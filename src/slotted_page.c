@@ -519,3 +519,101 @@ int slotted_page_compact(SlottedPage *page) {
 
     return 0;
 }
+
+/*
+ * Validates the structure and contents of a slotted page.
+ *
+ * Returns:
+ *  0  -> Page is valid
+ * -1  -> Page is corrupted or invalid
+ */
+int slotted_page_validate(const SlottedPage *page) {
+
+    // Step 1: Check whether the page pointer is valid.
+    if (page == NULL) {
+        return -1;
+    }
+
+    // Step 2: Read page metadata.
+    uint16_t num_slots =
+        slotted_page_get_num_slots(page);
+
+    uint16_t free_start =
+        slotted_page_get_free_space_start(page);
+
+    uint16_t free_end =
+        slotted_page_get_free_space_end(page);
+
+    // Step 3: Validate free-space boundaries.
+    if (free_start < PAGE_HEADER_SIZE ||
+        free_start > free_end ||
+        free_end > MINIDB_PAGE_SIZE) {
+        return -1;
+    }
+
+    // Step 4: Validate slot directory size.
+    uint32_t expected_free_start =
+        PAGE_HEADER_SIZE + (uint32_t)num_slots * SLOT_SIZE;
+
+    if (free_start != expected_free_start) {
+        return -1;
+    }
+
+    // Step 5: Validate individual slots and records.
+    for (uint16_t i = 0; i < num_slots; i++) {
+
+        Slot current;
+
+        if (slotted_page_get_slot(page, i, &current) != 0) {
+            return -1;
+        }
+
+        // Deleted slots must have both offset and length zero.
+        if (current.length == 0) {
+
+            if (current.offset != 0) {
+                return -1;
+            }
+
+            continue;
+        }
+
+        // Step 6: Validate active record boundaries.
+        uint32_t record_start = current.offset;
+        uint32_t record_end =
+            record_start + current.length;
+
+        if (record_start < free_end ||
+            record_end > MINIDB_PAGE_SIZE) {
+            return -1;
+        }
+
+        // Step 7: Check for overlapping records.
+        for (uint16_t j = i + 1; j < num_slots; j++) {
+
+            Slot other;
+
+            if (slotted_page_get_slot(page, j, &other) != 0) {
+                return -1;
+            }
+
+            // Ignore deleted slots.
+            if (other.length == 0) {
+                continue;
+            }
+
+            uint32_t other_start = other.offset;
+            uint32_t other_end =
+                other_start + other.length;
+
+            // Two intervals overlap if:
+            // start1 < end2 AND start2 < end1
+            if (record_start < other_end &&
+                other_start < record_end) {
+                return -1;
+            }
+        }
+    }
+
+    return 0;
+}

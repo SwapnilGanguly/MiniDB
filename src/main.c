@@ -9,9 +9,9 @@
 #define DATABASE_FILE "data/slotted_test.db"
 #define BUFFER_SIZE 100
 
+
 /*
- * Retrieves a record from a slot and compares it
- * with the expected string.
+ * Retrieves a record and compares it with the expected string.
  *
  * Returns:
  *  0  -> Record matches
@@ -315,7 +315,7 @@ int main(void) {
 
 
     // --------------------------------------------------
-    // STEP 13: Verify all records after slot reuse
+    // STEP 13: Verify records after slot reuse
     // --------------------------------------------------
 
     printf("\nVerifying all records after slot reuse:\n");
@@ -408,7 +408,96 @@ int main(void) {
 
 
     // --------------------------------------------------
-    // STEP 16: Write compacted page to database
+    // STEP 16: Test page validation
+    // --------------------------------------------------
+
+    printf("\nTesting page validation...\n");
+
+
+    // Test 1: Valid page should be accepted.
+
+    if (slotted_page_validate(&page) != 0) {
+        printf("Valid page was rejected!\n");
+        database_close(&db);
+        return 1;
+    }
+
+    printf("Valid page accepted successfully.\n");
+
+
+    // Test 2: Corrupted metadata should be rejected.
+
+    SlottedPage corrupted_page = page;
+
+    uint16_t num_slots =
+        slotted_page_get_num_slots(&corrupted_page);
+
+    free_start =
+        slotted_page_get_free_space_start(&corrupted_page);
+
+    free_end =
+        slotted_page_get_free_space_end(&corrupted_page);
+
+    slotted_page_set_header(
+        &corrupted_page,
+        num_slots,
+        free_start + 1,
+        free_end
+    );
+
+    if (slotted_page_validate(&corrupted_page) == 0) {
+        printf("ERROR: Corrupted metadata was accepted!\n");
+        database_close(&db);
+        return 1;
+    }
+
+    printf("Corrupted metadata rejected successfully.\n");
+
+
+    // Test 3: Overlapping records should be rejected.
+
+    corrupted_page = page;
+
+    Slot slot_zero;
+    Slot slot_one;
+
+    if (slotted_page_get_slot(
+            &corrupted_page, 0, &slot_zero
+        ) != 0 ||
+        slotted_page_get_slot(
+            &corrupted_page, 1, &slot_one
+        ) != 0) {
+
+        printf("Could not retrieve slots for overlap test!\n");
+        database_close(&db);
+        return 1;
+    }
+
+    // Make slot 1 point to slot 0's record.
+    slot_one.offset = slot_zero.offset;
+
+    if (slotted_page_set_slot(
+            &corrupted_page, 1, &slot_one
+        ) != 0) {
+
+        printf("Could not create overlapping record test!\n");
+        database_close(&db);
+        return 1;
+    }
+
+    if (slotted_page_validate(&corrupted_page) == 0) {
+        printf("ERROR: Overlapping records were accepted!\n");
+        database_close(&db);
+        return 1;
+    }
+
+    printf("Overlapping records rejected successfully.\n");
+
+    printf("All page validation tests passed.\n");
+
+
+    // --------------------------------------------------
+    // STEP 17: Write compacted page to database
     // --------------------------------------------------
 
     printf("\nWriting compacted page to database...\n");
@@ -428,7 +517,7 @@ int main(void) {
 
 
     // --------------------------------------------------
-    // STEP 17: Close database
+    // STEP 18: Close database
     // --------------------------------------------------
 
     printf("\nClosing database...\n");
@@ -439,7 +528,7 @@ int main(void) {
 
 
     // --------------------------------------------------
-    // STEP 18: Reopen database
+    // STEP 19: Reopen database
     // --------------------------------------------------
 
     printf("\nReopening database to verify persistence...\n");
@@ -453,7 +542,7 @@ int main(void) {
 
 
     // --------------------------------------------------
-    // STEP 19: Read compacted page from disk
+    // STEP 20: Read compacted page from disk
     // --------------------------------------------------
 
     printf("\nReading compacted page from disk...\n");
@@ -473,7 +562,22 @@ int main(void) {
 
 
     // --------------------------------------------------
-    // STEP 20: Verify persistence
+    // STEP 21: Validate persisted page
+    // --------------------------------------------------
+
+    printf("\nValidating persisted page...\n");
+
+    if (slotted_page_validate(&restored_page) != 0) {
+        printf("Persisted page validation failed!\n");
+        database_close(&db);
+        return 1;
+    }
+
+    printf("Persisted page validation passed.\n");
+
+
+    // --------------------------------------------------
+    // STEP 22: Verify persistence
     // --------------------------------------------------
 
     printf("\nVerifying records after reopening:\n");
@@ -498,7 +602,7 @@ int main(void) {
 
 
     // --------------------------------------------------
-    // STEP 21: Verify free space persisted
+    // STEP 23: Verify free-space metadata persistence
     // --------------------------------------------------
 
     uint16_t persisted_free_space =
@@ -515,7 +619,7 @@ int main(void) {
 
 
     // --------------------------------------------------
-    // STEP 22: Close database
+    // STEP 24: Close database
     // --------------------------------------------------
 
     database_close(&db);
@@ -526,7 +630,7 @@ int main(void) {
     // --------------------------------------------------
 
     printf("\n====================================\n");
-    printf("ALL DAY 2 TESTS PASSED!\n");
+    printf("ALL DAY 2 STORAGE TESTS PASSED!\n");
     printf("====================================\n");
 
     return 0;
