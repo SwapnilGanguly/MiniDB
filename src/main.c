@@ -5,10 +5,10 @@
 
 #include "database.h"
 #include "slotted_page.h"
+#include "btree.h"
 
 #define DATABASE_FILE "data/slotted_test.db"
 #define BUFFER_SIZE 100
-
 
 /*
  * Retrieves a record and compares it with the expected string.
@@ -32,6 +32,7 @@ int verify_record(
             BUFFER_SIZE - 1,
             &record_length
         ) != 0) {
+
         return -1;
     }
 
@@ -43,7 +44,6 @@ int verify_record(
 
     return 0;
 }
-
 
 int main(void) {
 
@@ -625,12 +625,329 @@ int main(void) {
     database_close(&db);
 
 
+    // ==================================================
+    // B+ TREE TESTS
+    // ==================================================
+
+    printf("\n====================================\n");
+    printf("       B+ TREE NODE TESTS\n");
+    printf("====================================\n");
+
+
+    // --------------------------------------------------
+    // STEP 25: Test node initialization
+    // --------------------------------------------------
+
+    printf("\nTesting B+ Tree node initialization...\n");
+
+    BTreeInternalNode internal_node;
+    BTreeLeafNode leaf_node;
+
+    btree_internal_node_init(&internal_node, 10);
+
+    if (internal_node.header.node_type != BTREE_INTERNAL_NODE ||
+        internal_node.header.num_keys != 0 ||
+        internal_node.header.parent_page_id != 10) {
+
+        printf("Internal node initialization failed!\n");
+        return 1;
+    }
+
+    printf("Internal node initialization passed.\n");
+
+
+    btree_leaf_node_init(&leaf_node, 10);
+
+    if (leaf_node.header.node_type != BTREE_LEAF_NODE ||
+        leaf_node.header.num_keys != 0 ||
+        leaf_node.header.parent_page_id != 10 ||
+        leaf_node.next_leaf_page_id != BTREE_INVALID_PAGE_ID) {
+
+        printf("Leaf node initialization failed!\n");
+        return 1;
+    }
+
+    printf("Leaf node initialization passed.\n");
+
+
+    // --------------------------------------------------
+    // STEP 26: Test node validation
+    // --------------------------------------------------
+
+    printf("\nTesting B+ Tree node validation...\n");
+
+    if (btree_internal_node_validate(&internal_node) != 0) {
+        printf("Valid internal node rejected!\n");
+        return 1;
+    }
+
+    printf("Valid internal node accepted.\n");
+
+
+    if (btree_leaf_node_validate(&leaf_node) != 0) {
+        printf("Valid leaf node rejected!\n");
+        return 1;
+    }
+
+    printf("Valid leaf node accepted.\n");
+
+
+    // Test invalid internal node type.
+
+    BTreeInternalNode corrupted_internal = internal_node;
+
+    corrupted_internal.header.node_type = 99;
+
+    if (btree_internal_node_validate(&corrupted_internal) == 0) {
+        printf("ERROR: Invalid internal node accepted!\n");
+        return 1;
+    }
+
+    printf("Invalid internal node rejected.\n");
+
+
+    // Test invalid leaf node type.
+
+    BTreeLeafNode corrupted_leaf = leaf_node;
+
+    corrupted_leaf.header.node_type = 99;
+
+    if (btree_leaf_node_validate(&corrupted_leaf) == 0) {
+        printf("ERROR: Invalid leaf node accepted!\n");
+        return 1;
+    }
+
+    printf("Invalid leaf node rejected.\n");
+
+
+    // Test excessive internal node keys.
+
+    corrupted_internal = internal_node;
+
+    corrupted_internal.header.num_keys =
+        BTREE_MAX_INTERNAL_KEYS + 1;
+
+    if (btree_internal_node_validate(&corrupted_internal) == 0) {
+        printf("ERROR: Oversized internal node accepted!\n");
+        return 1;
+    }
+
+    printf("Oversized internal node rejected.\n");
+
+
+    // Test excessive leaf node keys.
+
+    corrupted_leaf = leaf_node;
+
+    corrupted_leaf.header.num_keys =
+        BTREE_MAX_LEAF_KEYS + 1;
+
+    if (btree_leaf_node_validate(&corrupted_leaf) == 0) {
+        printf("ERROR: Oversized leaf node accepted!\n");
+        return 1;
+    }
+
+    printf("Oversized leaf node rejected.\n");
+
+    printf("All B+ Tree node validation tests passed.\n");
+
+
+    // --------------------------------------------------
+    // STEP 27: Test internal node serialization
+    // --------------------------------------------------
+
+    printf("\nTesting internal node serialization...\n");
+
+    BTreeInternalNode original_internal;
+    BTreeInternalNode restored_internal;
+
+    uint8_t internal_buffer[MINIDB_PAGE_SIZE];
+
+    btree_internal_node_init(&original_internal, 7);
+
+    original_internal.header.num_keys = 3;
+
+    original_internal.keys[0] = 10;
+    original_internal.keys[1] = 20;
+    original_internal.keys[2] = 30;
+
+    original_internal.children[0] = 1;
+    original_internal.children[1] = 2;
+    original_internal.children[2] = 3;
+    original_internal.children[3] = 4;
+
+
+    if (btree_internal_node_serialize(
+            &original_internal,
+            internal_buffer
+        ) != 0) {
+
+        printf("Internal node serialization failed!\n");
+        return 1;
+    }
+
+    printf("Internal node serialized successfully.\n");
+
+
+    if (btree_internal_node_deserialize(
+            internal_buffer,
+            &restored_internal
+        ) != 0) {
+
+        printf("Internal node deserialization failed!\n");
+        return 1;
+    }
+
+    printf("Internal node deserialized successfully.\n");
+
+
+    // Verify header.
+
+    if (restored_internal.header.node_type !=
+            original_internal.header.node_type ||
+        restored_internal.header.num_keys !=
+            original_internal.header.num_keys ||
+        restored_internal.header.parent_page_id !=
+            original_internal.header.parent_page_id) {
+
+        printf("Internal node header verification failed!\n");
+        return 1;
+    }
+
+    printf("Internal node header verification passed.\n");
+
+
+    // Verify keys and children.
+
+    for (uint16_t i = 0; i < 3; i++) {
+
+        if (restored_internal.keys[i] !=
+            original_internal.keys[i]) {
+
+            printf("Internal node key verification failed!\n");
+            return 1;
+        }
+    }
+
+    for (uint16_t i = 0; i <= 3; i++) {
+
+        if (restored_internal.children[i] !=
+            original_internal.children[i]) {
+
+            printf("Internal node child verification failed!\n");
+            return 1;
+        }
+    }
+
+    printf("Internal node keys and children verification passed.\n");
+
+    printf("Internal node round-trip test passed!\n");
+
+
+    // --------------------------------------------------
+    // STEP 28: Test leaf node serialization
+    // --------------------------------------------------
+
+    printf("\nTesting leaf node serialization...\n");
+
+    BTreeLeafNode original_leaf;
+    BTreeLeafNode restored_leaf;
+
+    uint8_t leaf_buffer[MINIDB_PAGE_SIZE];
+
+    btree_leaf_node_init(&original_leaf, 5);
+
+    original_leaf.header.num_keys = 3;
+    original_leaf.next_leaf_page_id = 8;
+
+
+    // Insert sample keys.
+
+    original_leaf.keys[0] = 10;
+    original_leaf.keys[1] = 20;
+    original_leaf.keys[2] = 30;
+
+
+    // Insert corresponding record locations.
+
+    original_leaf.locations[0].page_id = 1;
+    original_leaf.locations[0].slot_id = 2;
+
+    original_leaf.locations[1].page_id = 3;
+    original_leaf.locations[1].slot_id = 4;
+
+    original_leaf.locations[2].page_id = 5;
+    original_leaf.locations[2].slot_id = 6;
+
+
+    // Serialize leaf node.
+
+    if (btree_leaf_node_serialize(
+            &original_leaf,
+            leaf_buffer
+        ) != 0) {
+
+        printf("Leaf serialization failed!\n");
+        return 1;
+    }
+
+    printf("Leaf node serialized successfully.\n");
+
+
+    // Deserialize leaf node.
+
+    if (btree_leaf_node_deserialize(
+            leaf_buffer,
+            &restored_leaf
+        ) != 0) {
+
+        printf("Leaf deserialization failed!\n");
+        return 1;
+    }
+
+    printf("Leaf node deserialized successfully.\n");
+
+
+    // Verify header information.
+
+    if (restored_leaf.header.node_type != BTREE_LEAF_NODE ||
+        restored_leaf.header.num_keys != 3 ||
+        restored_leaf.header.parent_page_id != 5 ||
+        restored_leaf.next_leaf_page_id != 8) {
+
+        printf("Leaf header verification failed!\n");
+        return 1;
+    }
+
+    printf("Leaf header verification passed.\n");
+
+
+    // Verify keys and record locations.
+
+    for (int i = 0; i < 3; i++) {
+
+        if (original_leaf.keys[i] != restored_leaf.keys[i] ||
+            original_leaf.locations[i].page_id !=
+                restored_leaf.locations[i].page_id ||
+            original_leaf.locations[i].slot_id !=
+                restored_leaf.locations[i].slot_id) {
+
+            printf("Leaf data verification failed at index %d!\n", i);
+            return 1;
+        }
+    }
+
+    printf("Keys and record locations verification passed.\n");
+
+    printf("Leaf node round-trip test passed!\n");
+
+
     // --------------------------------------------------
     // FINAL RESULT
     // --------------------------------------------------
 
     printf("\n====================================\n");
-    printf("ALL DAY 2 STORAGE TESTS PASSED!\n");
+    printf("ALL STORAGE AND B+ TREE TESTS PASSED!\n");
     printf("====================================\n");
 
     return 0;
