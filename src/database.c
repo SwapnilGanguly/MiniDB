@@ -63,6 +63,7 @@ int database_create(Database *db, const char *filename) {
                  MINIDB_PAGE_SIZE);
 
     write_uint32(header + HEADER_PAGE_COUNT_OFFSET, 1);
+    write_uint32(header + HEADER_ROOT_PAGE_ID_OFFSET, 0);
 
     /*
      * Write the complete header page to disk.
@@ -93,12 +94,16 @@ int database_create(Database *db, const char *filename) {
     }
 
     db->pager.page_count = 1;
+    db->root_page_id = 0;
 
     printf("Database created successfully: %s\n", filename);
 
     return 0;
 }
 
+/*
+ * Opens an existing database file.
+ */
 /*
  * Opens an existing database file.
  */
@@ -195,6 +200,29 @@ int database_open(Database *db, const char *filename) {
     }
 
     /*
+     * Retrieve the B+ Tree root page ID.
+     *
+     * Page ID 0 is reserved for the database header,
+     * so 0 represents an empty tree.
+     */
+    db->root_page_id =
+        read_uint32(header + HEADER_ROOT_PAGE_ID_OFFSET);
+
+    /*
+     * Validate the root page ID.
+     */
+    if (db->root_page_id != 0 &&
+        db->root_page_id >= db->pager.page_count) {
+
+        fprintf(stderr, "Invalid B+ Tree root page ID\n");
+
+        fclose(db->pager.file);
+        db->pager.file = NULL;
+
+        return -1;
+    }
+
+    /*
      * Verify that the physical file size matches
      * the page count stored in the header.
      */
@@ -224,6 +252,7 @@ int database_open(Database *db, const char *filename) {
 
     printf("Database opened successfully: %s\n", filename);
     printf("Total pages: %u\n", db->pager.page_count);
+    printf("Root page ID: %u\n", db->root_page_id);
 
     return 0;
 }
@@ -252,3 +281,49 @@ int database_close(Database *db) {
 
     return 0;
 }
+
+/*
+ * Updates the B+ Tree root Page ID in the database header.
+ */
+int database_set_root_page_id(Database *db, uint32_t root_page_id) {
+
+    if (db == NULL || db->pager.file == NULL) {
+        return -1;
+    }
+
+    /*
+     * Page 0 is reserved for the database header.
+     * A nonzero root must refer to an allocated page.
+     */
+    if (root_page_id != 0 &&
+        root_page_id >= db->pager.page_count) {
+        return -1;
+    }
+
+    unsigned char buffer[4];
+
+    write_uint32(buffer, root_page_id);
+
+    if (fseek(db->pager.file,
+              HEADER_ROOT_PAGE_ID_OFFSET,
+              SEEK_SET) != 0) {
+        perror("Failed to seek to root page ID");
+        return -1;
+    }
+
+    if (fwrite(buffer, 1, sizeof(buffer), db->pager.file)
+        != sizeof(buffer)) {
+        perror("Failed to write root page ID");
+        return -1;
+    }
+
+    if (fflush(db->pager.file) != 0) {
+        perror("Failed to flush root page ID");
+        return -1;
+    }
+
+    db->root_page_id = root_page_id;
+
+    return 0;
+}
+

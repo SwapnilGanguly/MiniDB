@@ -366,3 +366,1122 @@ int btree_leaf_node_deserialize(
 
     return 0;
 }
+
+int btree_internal_node_search(
+    const BTreeInternalNode *node,
+    uint32_t key,
+    uint32_t *child_page_id
+) {
+    if (node == NULL || child_page_id == NULL) {
+        return 0;
+    }
+
+    if (btree_internal_node_validate(node) != 0) {
+        return 0;
+    }
+
+    uint16_t low = 0;
+    uint16_t high = node->header.num_keys;
+
+    // Find the first key greater than the search key.
+    while (low < high) {
+        uint16_t mid = low + (high - low) / 2;
+
+        if (key < node->keys[mid]) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+
+    // The resulting index identifies the child.
+    *child_page_id = node->children[low];
+
+    return 1;
+}
+
+int btree_leaf_node_search(
+    const BTreeLeafNode *node,
+    uint32_t key,
+    RecordLocation *location
+) {
+    if (node == NULL || location == NULL) {
+        return -1;
+    }
+
+    if (btree_leaf_node_validate(node) != 0) {
+        return -1;
+    }
+
+    uint16_t low = 0;
+    uint16_t high = node->header.num_keys;
+
+    // Binary search for the exact key.
+    while (low < high) {
+        uint16_t mid = low + (high - low) / 2;
+
+        if (node->keys[mid] == key) {
+            *location = node->locations[mid];
+            return 0;
+        }
+
+        if (node->keys[mid] < key) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+
+    // Key was not found.
+    return -1;
+}
+
+/*
+ * Write an internal B+ Tree node to a database page.
+ */
+int btree_write_internal_node(
+    Pager *pager,
+    uint32_t page_id,
+    const BTreeInternalNode *node
+) {
+    if (pager == NULL || node == NULL || page_id == BTREE_INVALID_PAGE_ID) {
+        return -1;
+    }
+
+    uint8_t buffer[MINIDB_PAGE_SIZE];
+
+    /* Serialize the node into a page-sized buffer. */
+    if (btree_internal_node_serialize(node, buffer) != 0) {
+        return -1;
+    }
+
+    /* Write the serialized page to disk. */
+    if (pager_write_page(pager, page_id, buffer) != 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/*
+ * Read an internal B+ Tree node from a database page.
+ */
+int btree_read_internal_node(
+    Pager *pager,
+    uint32_t page_id,
+    BTreeInternalNode *node
+) {
+    if (pager == NULL || node == NULL || page_id == BTREE_INVALID_PAGE_ID) {
+        return -1;
+    }
+
+    uint8_t buffer[MINIDB_PAGE_SIZE];
+
+    /* Read the page from disk. */
+    if (pager_read_page(pager, page_id, buffer) != 0) {
+        return -1;
+    }
+
+    /* Deserialize the page into an internal node. */
+    if (btree_internal_node_deserialize(buffer, node) != 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/*
+ * Write a leaf B+ Tree node to a database page.
+ */
+int btree_write_leaf_node(
+    Pager *pager,
+    uint32_t page_id,
+    const BTreeLeafNode *node
+) {
+    if (pager == NULL || node == NULL || page_id == BTREE_INVALID_PAGE_ID) {
+        return -1;
+    }
+
+    uint8_t buffer[MINIDB_PAGE_SIZE];
+
+    /* Serialize the node into a page-sized buffer. */
+    if (btree_leaf_node_serialize(node, buffer) != 0) {
+        return -1;
+    }
+
+    /* Write the serialized page to disk. */
+    if (pager_write_page(pager, page_id, buffer) != 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/*
+ * Read a leaf B+ Tree node from a database page.
+ */
+int btree_read_leaf_node(
+    Pager *pager,
+    uint32_t page_id,
+    BTreeLeafNode *node
+) {
+    if (pager == NULL || node == NULL || page_id == BTREE_INVALID_PAGE_ID) {
+        return -1;
+    }
+
+    uint8_t buffer[MINIDB_PAGE_SIZE];
+
+    /* Read the page from disk. */
+    if (pager_read_page(pager, page_id, buffer) != 0) {
+        return -1;
+    }
+
+    /* Deserialize the page into a leaf node. */
+    if (btree_leaf_node_deserialize(buffer, node) != 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/*
+ * Creates the initial root leaf node of an empty B+ Tree.
+ */
+int btree_initialize(Database *db) {
+
+    if (db == NULL || db->pager.file == NULL) {
+        return -1;
+    }
+
+    /* Do not overwrite an existing tree. */
+    if (db->root_page_id != BTREE_INVALID_PAGE_ID) {
+        return -1;
+    }
+
+    uint32_t root_page_id;
+
+    /* Allocate a new database page for the root leaf. */
+    if (pager_allocate_page(&db->pager, &root_page_id) != 0) {
+        return -1;
+    }
+
+    BTreeLeafNode root;
+
+    /* Initialize an empty root leaf. */
+    btree_leaf_node_init(&root, BTREE_INVALID_PAGE_ID);
+
+    /* Persist the root leaf to its allocated page. */
+    if (btree_write_leaf_node(
+            &db->pager,
+            root_page_id,
+            &root) != 0) {
+        return -1;
+    }
+
+    /* Store its Page ID in the database header. */
+    if (database_set_root_page_id(db, root_page_id) != 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/*
+ * Searches the B+ Tree, starting from the root page.
+ */
+int btree_search(
+    Database *db,
+    uint32_t key,
+    RecordLocation *location
+) {
+    if (db == NULL ||
+        db->pager.file == NULL ||
+        location == NULL) {
+        return -1;
+    }
+
+    /* An empty tree has no root. */
+    if (db->root_page_id == BTREE_INVALID_PAGE_ID) {
+        return 1;
+    }
+
+    uint32_t current_page_id = db->root_page_id;
+
+    /*
+     * Each iteration moves down one level.
+     * The page-count limit protects against cycles or corrupt pointers.
+     */
+    for (uint32_t steps = 0;
+         steps < db->pager.page_count;
+         steps++) {
+
+        if (current_page_id == BTREE_INVALID_PAGE_ID ||
+            current_page_id >= db->pager.page_count) {
+            return -1;
+        }
+
+        uint8_t buffer[MINIDB_PAGE_SIZE];
+
+        if (pager_read_page(
+                &db->pager,
+                current_page_id,
+                buffer) != 0) {
+            return -1;
+        }
+
+        uint8_t node_type = buffer[BTREE_NODE_TYPE_OFFSET];
+
+        /*
+         * Case 1: Internal node.
+         * Find the correct child and continue traversal.
+         */
+        if (node_type == BTREE_INTERNAL_NODE) {
+
+            BTreeInternalNode node;
+
+            if (btree_internal_node_deserialize(
+                    buffer,
+                    &node) != 0) {
+                return -1;
+            }
+
+            uint32_t child_page_id;
+
+            if (btree_internal_node_search(
+                    &node,
+                    key,
+                    &child_page_id) != 1) {
+                return -1;
+            }
+
+            if (child_page_id == BTREE_INVALID_PAGE_ID ||
+                child_page_id >= db->pager.page_count) {
+                return -1;
+            }
+
+            current_page_id = child_page_id;
+        }
+
+        /*
+         * Case 2: Leaf node.
+         * Search for the exact key.
+         */
+        else if (node_type == BTREE_LEAF_NODE) {
+
+            BTreeLeafNode node;
+
+            if (btree_leaf_node_deserialize(
+                    buffer,
+                    &node) != 0) {
+                return -1;
+            }
+
+            if (btree_leaf_node_search(
+                    &node,
+                    key,
+                    location) == 0) {
+                return 0;
+            }
+
+            return 1;
+        }
+
+        /* Unknown node type indicates a corrupt page. */
+        else {
+            return -1;
+        }
+    }
+
+    /* Traversal exceeded the maximum possible tree depth. */
+    return -1;
+}
+
+/*
+ * Insert a key and its record location into a leaf node.
+ *
+ * Keys are maintained in ascending order.
+ * Duplicate keys are rejected.
+ */
+int btree_leaf_node_insert(
+    BTreeLeafNode *node,
+    uint32_t key,
+    RecordLocation location
+) {
+    if (node == NULL) {
+        return -1;
+    }
+
+    if (btree_leaf_node_validate(node) != 0) {
+        return -1;
+    }
+
+    uint16_t count = node->header.num_keys;
+
+    /* Reject insertion when the leaf is full. */
+    if (count >= BTREE_MAX_LEAF_KEYS) {
+        return -1;
+    }
+
+    /* Find the correct insertion position. */
+    uint16_t position = 0;
+
+    while (position < count && node->keys[position] < key) {
+        position++;
+    }
+
+    /* Reject duplicate keys. */
+    if (position < count && node->keys[position] == key) {
+        return -1;
+    }
+
+    /*
+     * Shift existing entries one position to the right.
+     * Keys and record locations must remain aligned.
+     */
+    for (uint16_t i = count; i > position; i--) {
+        node->keys[i] = node->keys[i - 1];
+        node->locations[i] = node->locations[i - 1];
+    }
+
+    /* Insert the new entry. */
+    node->keys[position] = key;
+    node->locations[position] = location;
+
+    node->header.num_keys++;
+
+    return 0;
+}
+
+/*
+ * Splits a full leaf node into two leaves.
+ *
+ * The original leaf becomes the left leaf.
+ * The right leaf receives the remaining entries.
+ *
+ * The caller is responsible for allocating the right page
+ * and persisting both nodes.
+ */
+int btree_leaf_node_split(
+    BTreeLeafNode *left,
+    BTreeLeafNode *right,
+    uint32_t new_right_page_id
+) {
+    if (left == NULL || right == NULL) {
+        return -1;
+    }
+
+    if (left == right ||
+        new_right_page_id == BTREE_INVALID_PAGE_ID) {
+        return -1;
+    }
+
+    if (btree_leaf_node_validate(left) != 0) {
+        return -1;
+    }
+
+    if (left->header.num_keys != BTREE_MAX_LEAF_KEYS) {
+        return -1;
+    }
+
+    /*
+     * Preserve the original sibling pointer.
+     * The new right leaf will point to the old next leaf.
+     */
+    uint32_t old_next = left->next_leaf_page_id;
+
+    /*
+     * Initialize the new right leaf with the same parent.
+     */
+    btree_leaf_node_init(
+        right,
+        left->header.parent_page_id
+    );
+
+    /*
+     * Split 408 entries into two halves:
+     * Left: 204 entries
+     * Right: 204 entries
+     */
+    uint16_t split_index = BTREE_MAX_LEAF_KEYS / 2;
+
+    uint16_t right_count =
+        BTREE_MAX_LEAF_KEYS - split_index;
+
+    /*
+     * Move the upper half into the right leaf.
+     */
+    for (uint16_t i = 0; i < right_count; i++) {
+        right->keys[i] = left->keys[split_index + i];
+
+        right->locations[i] =
+            left->locations[split_index + i];
+    }
+
+    right->header.num_keys = right_count;
+
+    /*
+     * Update the left leaf.
+     */
+    left->header.num_keys = split_index;
+
+    /*
+     * Link the two leaves.
+     */
+    right->next_leaf_page_id = old_next;
+    left->next_leaf_page_id = new_right_page_id;
+
+    return 0;
+}
+
+int btree_leaf_node_split_with_entry(
+    BTreeLeafNode *left,
+    BTreeLeafNode *right,
+    uint32_t new_right_page_id,
+    uint32_t key,
+    RecordLocation location
+) {
+    if (left == NULL || right == NULL ||
+        left == right ||
+        new_right_page_id == BTREE_INVALID_PAGE_ID) {
+        return -1;
+    }
+
+    if (btree_leaf_node_validate(left) != 0 ||
+        left->header.num_keys != BTREE_MAX_LEAF_KEYS) {
+        return -1;
+    }
+
+    // Check for duplicate keys before modifying anything.
+    for (uint16_t i = 0; i < BTREE_MAX_LEAF_KEYS; i++) {
+        if (left->keys[i] == key) {
+            return -1;
+        }
+    }
+
+    // Temporary arrays to hold all 409 entries in sorted order.
+    uint32_t keys[BTREE_MAX_LEAF_KEYS + 1];
+    RecordLocation locations[BTREE_MAX_LEAF_KEYS + 1];
+
+    uint16_t i = 0;
+    uint16_t j = 0;
+    uint16_t position = 0;
+
+    // Merge the incoming entry with the existing sorted entries.
+    while (i < BTREE_MAX_LEAF_KEYS) {
+        if (position == 0 && key < left->keys[i]) {
+            keys[j] = key;
+            locations[j] = location;
+            j++;
+            position = 1;
+        }
+
+        keys[j] = left->keys[i];
+        locations[j] = left->locations[i];
+
+        i++;
+        j++;
+    }
+
+    // Incoming key is larger than every existing key.
+    if (position == 0) {
+        keys[j] = key;
+        locations[j] = location;
+    }
+
+    // Prepare temporary nodes before modifying the originals.
+    BTreeLeafNode new_left;
+    BTreeLeafNode new_right;
+
+    uint32_t old_next = left->next_leaf_page_id;
+    uint32_t parent = left->header.parent_page_id;
+
+    btree_leaf_node_init(&new_left, parent);
+    btree_leaf_node_init(&new_right, parent);
+
+    uint16_t split_index = (BTREE_MAX_LEAF_KEYS + 1) / 2;
+
+    // Populate the left node.
+    for (uint16_t k = 0; k < split_index; k++) {
+        new_left.keys[k] = keys[k];
+        new_left.locations[k] = locations[k];
+    }
+
+    new_left.header.num_keys = split_index;
+
+    // Populate the right node.
+    uint16_t right_count = BTREE_MAX_LEAF_KEYS + 1 - split_index;
+
+    for (uint16_t k = 0; k < right_count; k++) {
+        new_right.keys[k] = keys[split_index + k];
+        new_right.locations[k] = locations[split_index + k];
+    }
+
+    new_right.header.num_keys = right_count;
+
+    // Update sibling pointers.
+    new_left.next_leaf_page_id = new_right_page_id;
+    new_right.next_leaf_page_id = old_next;
+
+    // Commit the changes.
+    *left = new_left;
+    *right = new_right;
+
+    return 0;
+}
+
+int btree_internal_node_insert(
+    BTreeInternalNode *node,
+    uint32_t key,
+    uint32_t right_child_page_id
+) {
+    if (node == NULL ||
+        right_child_page_id == BTREE_INVALID_PAGE_ID) {
+        return -1;
+    }
+
+    if (btree_internal_node_validate(node) != 0) {
+        return -1;
+    }
+
+    uint16_t count = node->header.num_keys;
+
+    // Internal node must have space for another key.
+    if (count >= BTREE_MAX_INTERNAL_KEYS) {
+        return -1;
+    }
+
+    // Find the sorted insertion position.
+    uint16_t position = 0;
+
+    while (position < count && node->keys[position] < key) {
+        position++;
+    }
+
+    // Reject duplicate separator keys.
+    if (position < count && node->keys[position] == key) {
+        return -1;
+    }
+
+    /*
+     * Shift keys to make room.
+     * The new key separates the existing left child
+     * from the new right child.
+     */
+    for (uint16_t i = count; i > position; i--) {
+        node->keys[i] = node->keys[i - 1];
+    }
+
+    /*
+     * Shift child pointers.
+     * The right child of the inserted separator
+     * must occupy position + 1.
+     */
+    for (uint16_t i = count + 1; i > position + 1; i--) {
+        node->children[i] = node->children[i - 1];
+    }
+
+    node->keys[position] = key;
+    node->children[position + 1] = right_child_page_id;
+
+    node->header.num_keys++;
+
+    return 0;
+}
+
+int btree_internal_node_split(
+    BTreeInternalNode *left,
+    BTreeInternalNode *right,
+    uint32_t *promoted_key
+) {
+    if (left == NULL || right == NULL ||
+        promoted_key == NULL || left == right) {
+        return -1;
+    }
+
+    if (btree_internal_node_validate(left) != 0 ||
+        left->header.num_keys != BTREE_MAX_INTERNAL_KEYS) {
+        return -1;
+    }
+
+    /*
+     * 510 keys:
+     * Left:      255 keys
+     * Promoted:  1 key
+     * Right:     254 keys
+     */
+    uint16_t middle = BTREE_MAX_INTERNAL_KEYS / 2;
+
+    uint32_t median_key = left->keys[middle];
+
+    BTreeInternalNode new_left;
+    BTreeInternalNode new_right;
+
+    uint32_t parent_page_id = left->header.parent_page_id;
+
+    btree_internal_node_init(&new_left, parent_page_id);
+    btree_internal_node_init(&new_right, parent_page_id);
+
+    // Copy keys greater than the promoted key.
+    uint16_t right_key_count =
+        BTREE_MAX_INTERNAL_KEYS - middle - 1;
+
+    for (uint16_t i = 0; i < right_key_count; i++) {
+        new_right.keys[i] = left->keys[middle + 1 + i];
+    }
+
+    // Copy the corresponding right-side child pointers.
+    for (uint16_t i = 0; i <= right_key_count; i++) {
+        new_right.children[i] = left->children[middle + 1 + i];
+    }
+
+    new_right.header.num_keys = right_key_count;
+
+    // Keep keys and children smaller than the promoted key.
+    for (uint16_t i = 0; i < middle; i++) {
+        new_left.keys[i] = left->keys[i];
+    }
+
+    for (uint16_t i = 0; i <= middle; i++) {
+        new_left.children[i] = left->children[i];
+    }
+
+    new_left.header.num_keys = middle;
+
+    // Commit the split.
+    *left = new_left;
+    *right = new_right;
+    *promoted_key = median_key;
+
+    return 0;
+}
+
+static int btree_update_child_parent(
+    Database *db,
+    uint32_t child_page_id,
+    uint32_t parent_page_id
+) {
+    if (db == NULL ||
+        child_page_id == BTREE_INVALID_PAGE_ID ||
+        child_page_id >= db->pager.page_count) {
+        return -1;
+    }
+
+    uint8_t buffer[MINIDB_PAGE_SIZE];
+
+    if (pager_read_page(
+            &db->pager,
+            child_page_id,
+            buffer) != 0) {
+        return -1;
+    }
+
+    uint8_t node_type = buffer[BTREE_NODE_TYPE_OFFSET];
+
+    if (node_type == BTREE_LEAF_NODE) {
+        BTreeLeafNode leaf;
+
+        if (btree_leaf_node_deserialize(buffer, &leaf) != 0) {
+            return -1;
+        }
+
+        leaf.header.parent_page_id = parent_page_id;
+
+        return btree_write_leaf_node(
+            &db->pager,
+            child_page_id,
+            &leaf
+        );
+    }
+
+    if (node_type == BTREE_INTERNAL_NODE) {
+        BTreeInternalNode internal;
+
+        if (btree_internal_node_deserialize(buffer, &internal) != 0) {
+            return -1;
+        }
+
+        internal.header.parent_page_id = parent_page_id;
+
+        return btree_write_internal_node(
+            &db->pager,
+            child_page_id,
+            &internal
+        );
+    }
+
+    return -1;
+}
+
+static int btree_split_child(
+    Database *db,
+    uint32_t parent_page_id,
+    BTreeInternalNode *parent,
+    uint16_t child_index
+) {
+    if (db == NULL || parent == NULL ||
+        child_index > parent->header.num_keys ||
+        parent->header.num_keys >= BTREE_MAX_INTERNAL_KEYS) {
+        return -1;
+    }
+
+    uint32_t child_page_id = parent->children[child_index];
+    uint32_t right_page_id;
+
+    if (child_page_id == BTREE_INVALID_PAGE_ID ||
+        pager_allocate_page(&db->pager, &right_page_id) != 0) {
+        return -1;
+    }
+
+    uint8_t buffer[MINIDB_PAGE_SIZE];
+
+    if (pager_read_page(&db->pager, child_page_id, buffer) != 0) {
+        return -1;
+    }
+
+    uint32_t separator;
+
+    if (buffer[BTREE_NODE_TYPE_OFFSET] == BTREE_LEAF_NODE) {
+        BTreeLeafNode left;
+        BTreeLeafNode right;
+
+        if (btree_leaf_node_deserialize(buffer, &left) != 0 ||
+            left.header.num_keys != BTREE_MAX_LEAF_KEYS ||
+            btree_leaf_node_split(
+                &left, &right, right_page_id) != 0) {
+            return -1;
+        }
+
+        separator = right.keys[0];
+
+        if (btree_write_leaf_node(
+                &db->pager, child_page_id, &left) != 0 ||
+            btree_write_leaf_node(
+                &db->pager, right_page_id, &right) != 0) {
+            return -1;
+        }
+    } else if (buffer[BTREE_NODE_TYPE_OFFSET] == BTREE_INTERNAL_NODE) {
+        BTreeInternalNode left;
+        BTreeInternalNode right;
+
+        if (btree_internal_node_deserialize(buffer, &left) != 0 ||
+            left.header.num_keys != BTREE_MAX_INTERNAL_KEYS ||
+            btree_internal_node_split(
+                &left, &right, &separator) != 0) {
+            return -1;
+        }
+
+        left.header.parent_page_id = parent_page_id;
+        right.header.parent_page_id = parent_page_id;
+
+        /* The children moved to the right node need new parent IDs. */
+        for (uint16_t i = 0; i <= right.header.num_keys; i++) {
+            if (btree_update_child_parent(
+                    db,
+                    right.children[i],
+                    right_page_id) != 0) {
+                return -1;
+            }
+        }
+
+        if (btree_write_internal_node(
+                &db->pager, child_page_id, &left) != 0 ||
+            btree_write_internal_node(
+                &db->pager, right_page_id, &right) != 0) {
+            return -1;
+        }
+    } else {
+        return -1;
+    }
+
+    if (btree_internal_node_insert(
+            parent, separator, right_page_id) != 0) {
+        return -1;
+    }
+
+    return btree_write_internal_node(
+        &db->pager, parent_page_id, parent
+    );
+}
+
+static int btree_split_root(Database *db) {
+    if (db == NULL ||
+        db->root_page_id == BTREE_INVALID_PAGE_ID) {
+        return -1;
+    }
+
+    uint32_t old_root_id = db->root_page_id;
+    uint32_t right_page_id;
+    uint32_t new_root_id;
+
+    if (pager_allocate_page(&db->pager, &right_page_id) != 0 ||
+        pager_allocate_page(&db->pager, &new_root_id) != 0) {
+        return -1;
+    }
+
+    uint8_t buffer[MINIDB_PAGE_SIZE];
+
+    if (pager_read_page(&db->pager, old_root_id, buffer) != 0) {
+        return -1;
+    }
+
+    uint32_t separator;
+    uint8_t node_type = buffer[BTREE_NODE_TYPE_OFFSET];
+
+    if (node_type == BTREE_LEAF_NODE) {
+        BTreeLeafNode left;
+        BTreeLeafNode right;
+
+        if (btree_leaf_node_deserialize(buffer, &left) != 0 ||
+            left.header.num_keys != BTREE_MAX_LEAF_KEYS ||
+            btree_leaf_node_split(
+                &left, &right, right_page_id) != 0) {
+            return -1;
+        }
+
+        separator = right.keys[0];
+
+        left.header.parent_page_id = new_root_id;
+        right.header.parent_page_id = new_root_id;
+
+        if (btree_write_leaf_node(
+                &db->pager, old_root_id, &left) != 0 ||
+            btree_write_leaf_node(
+                &db->pager, right_page_id, &right) != 0) {
+            return -1;
+        }
+    } else if (node_type == BTREE_INTERNAL_NODE) {
+        BTreeInternalNode left;
+        BTreeInternalNode right;
+
+        if (btree_internal_node_deserialize(buffer, &left) != 0 ||
+            left.header.num_keys != BTREE_MAX_INTERNAL_KEYS ||
+            btree_internal_node_split(
+                &left, &right, &separator) != 0) {
+            return -1;
+        }
+
+        left.header.parent_page_id = new_root_id;
+        right.header.parent_page_id = new_root_id;
+
+        /* Children moved to the right node now belong to that node. */
+        for (uint16_t i = 0; i <= right.header.num_keys; i++) {
+            if (btree_update_child_parent(
+                    db, right.children[i], right_page_id) != 0) {
+                return -1;
+            }
+        }
+
+        if (btree_write_internal_node(
+                &db->pager, old_root_id, &left) != 0 ||
+            btree_write_internal_node(
+                &db->pager, right_page_id, &right) != 0) {
+            return -1;
+        }
+    } else {
+        return -1;
+    }
+
+    BTreeInternalNode new_root;
+    btree_internal_node_init(&new_root, BTREE_INVALID_PAGE_ID);
+
+    new_root.header.num_keys = 1;
+    new_root.keys[0] = separator;
+    new_root.children[0] = old_root_id;
+    new_root.children[1] = right_page_id;
+
+    if (btree_write_internal_node(
+            &db->pager, new_root_id, &new_root) != 0 ||
+        database_set_root_page_id(db, new_root_id) != 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/*
+ * Insert a key into the B+ Tree using top-down splitting.
+ *
+ * A full child is split before descending into it. This guarantees
+ * that the leaf reached at the end of traversal has free space.
+ */
+int btree_insert(
+    Database *db,
+    uint32_t key,
+    RecordLocation location
+) {
+    if (db == NULL || db->pager.file == NULL ||
+        db->root_page_id == BTREE_INVALID_PAGE_ID) {
+        return -1;
+    }
+
+    /* Reject duplicates before changing any pages. */
+    RecordLocation existing_location;
+
+    int search_result = btree_search(
+        db, key, &existing_location
+    );
+
+    if (search_result == 0) {
+        return -1;
+    }
+
+    if (search_result != 1) {
+        return -1;
+    }
+
+    /* A full root must be split before traversal begins. */
+    uint8_t root_buffer[MINIDB_PAGE_SIZE];
+
+    if (pager_read_page(
+            &db->pager, db->root_page_id, root_buffer) != 0) {
+        return -1;
+    }
+
+    uint8_t root_type = root_buffer[BTREE_NODE_TYPE_OFFSET];
+    int root_is_full = 0;
+
+    if (root_type == BTREE_LEAF_NODE) {
+        BTreeLeafNode root;
+
+        if (btree_leaf_node_deserialize(root_buffer, &root) != 0) {
+            return -1;
+        }
+
+        root_is_full =
+            root.header.num_keys == BTREE_MAX_LEAF_KEYS;
+    } else if (root_type == BTREE_INTERNAL_NODE) {
+        BTreeInternalNode root;
+
+        if (btree_internal_node_deserialize(root_buffer, &root) != 0) {
+            return -1;
+        }
+
+        root_is_full =
+            root.header.num_keys == BTREE_MAX_INTERNAL_KEYS;
+    } else {
+        return -1;
+    }
+
+    if (root_is_full && btree_split_root(db) != 0) {
+        return -1;
+    }
+
+    uint32_t current_page_id = db->root_page_id;
+
+    for (uint32_t steps = 0;
+         steps < db->pager.page_count;
+         steps++) {
+        uint8_t buffer[MINIDB_PAGE_SIZE];
+
+        if (current_page_id == BTREE_INVALID_PAGE_ID ||
+            current_page_id >= db->pager.page_count ||
+            pager_read_page(
+                &db->pager, current_page_id, buffer) != 0) {
+            return -1;
+        }
+
+        uint8_t node_type = buffer[BTREE_NODE_TYPE_OFFSET];
+
+        if (node_type == BTREE_LEAF_NODE) {
+            BTreeLeafNode leaf;
+
+            if (btree_leaf_node_deserialize(buffer, &leaf) != 0 ||
+                leaf.header.num_keys >= BTREE_MAX_LEAF_KEYS) {
+                return -1;
+            }
+
+            if (btree_leaf_node_insert(&leaf, key, location) != 0) {
+                return -1;
+            }
+
+            return btree_write_leaf_node(
+                &db->pager, current_page_id, &leaf
+            );
+        }
+
+        if (node_type != BTREE_INTERNAL_NODE) {
+            return -1;
+        }
+
+        BTreeInternalNode parent;
+
+        if (btree_internal_node_deserialize(buffer, &parent) != 0) {
+            return -1;
+        }
+
+        /* Select the child; equality routes to the right child. */
+        uint16_t child_index = 0;
+
+        while (child_index < parent.header.num_keys &&
+               key >= parent.keys[child_index]) {
+            child_index++;
+        }
+
+        uint32_t child_page_id = parent.children[child_index];
+
+        if (child_page_id == BTREE_INVALID_PAGE_ID ||
+            child_page_id >= db->pager.page_count) {
+            return -1;
+        }
+
+        uint8_t child_buffer[MINIDB_PAGE_SIZE];
+
+        if (pager_read_page(
+                &db->pager, child_page_id, child_buffer) != 0) {
+            return -1;
+        }
+
+        uint8_t child_type = child_buffer[BTREE_NODE_TYPE_OFFSET];
+        int child_is_full = 0;
+
+        if (child_type == BTREE_LEAF_NODE) {
+            BTreeLeafNode child;
+
+            if (btree_leaf_node_deserialize(
+                    child_buffer, &child) != 0) {
+                return -1;
+            }
+
+            child_is_full =
+                child.header.num_keys == BTREE_MAX_LEAF_KEYS;
+        } else if (child_type == BTREE_INTERNAL_NODE) {
+            BTreeInternalNode child;
+
+            if (btree_internal_node_deserialize(
+                    child_buffer, &child) != 0) {
+                return -1;
+            }
+
+            child_is_full =
+                child.header.num_keys == BTREE_MAX_INTERNAL_KEYS;
+        } else {
+            return -1;
+        }
+
+        if (child_is_full) {
+            if (btree_split_child(
+                    db, current_page_id, &parent, child_index) != 0) {
+                return -1;
+            }
+
+            /*
+             * The split inserted a separator into parent.
+             * Recompute the child index because the target may
+             * now belong to the newly created right sibling.
+             */
+            child_index = 0;
+
+            while (child_index < parent.header.num_keys &&
+                   key >= parent.keys[child_index]) {
+                child_index++;
+            }
+
+            child_page_id = parent.children[child_index];
+        }
+
+        current_page_id = child_page_id;
+    }
+
+    /* Traversal exceeded the maximum possible tree depth. */
+    return -1;
+}

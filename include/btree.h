@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 #include "common.h"
+#include "pager.h"
+#include "database.h"
 
 /*
  * B+ Tree node types.
@@ -173,6 +175,128 @@ int btree_leaf_node_serialize(
 int btree_leaf_node_deserialize(
     const uint8_t *buffer,
     BTreeLeafNode *node
+);
+
+int btree_internal_node_search(
+    const BTreeInternalNode *node,
+    uint32_t key,
+    uint32_t *child_page_id
+);
+
+int btree_leaf_node_search(
+    const BTreeLeafNode *node,
+    uint32_t key,
+    RecordLocation *location
+);
+
+/*
+ * Persistent B+ Tree node operations.
+ *
+ * Returns 0 on success, -1 on failure.
+ */
+int btree_write_internal_node(
+    Pager *pager,
+    uint32_t page_id,
+    const BTreeInternalNode *node
+);
+
+int btree_read_internal_node(
+    Pager *pager,
+    uint32_t page_id,
+    BTreeInternalNode *node
+);
+
+int btree_write_leaf_node(
+    Pager *pager,
+    uint32_t page_id,
+    const BTreeLeafNode *node
+);
+
+int btree_read_leaf_node(
+    Pager *pager,
+    uint32_t page_id,
+    BTreeLeafNode *node
+);
+
+
+/*
+ * Initialize an empty B+ Tree by creating its root leaf.
+ * Returns 0 on success, -1 on failure.
+ */
+int btree_initialize(Database *db);
+
+/*
+ * Search for a key in the B+ Tree.
+ *
+ * Returns:
+ *  0 -> Key found
+ *  1 -> Key not found
+ * -1 -> Error
+ */
+int btree_search(
+    Database *db,
+    uint32_t key,
+    RecordLocation *location
+);
+
+/*
+ * Insert a key and its record location into the B+ Tree.
+ *
+ * Returns:
+ *  0 -> Success
+ * -1 -> Error or duplicate key
+ */
+int btree_insert(
+    Database *db,
+    uint32_t key,
+    RecordLocation location
+);
+
+/*
+ * Insert a key and its record location into a leaf node.
+ *
+ * Returns:
+ *  0 -> Success
+ * -1 -> Invalid input, duplicate key, or full leaf
+ */
+int btree_leaf_node_insert(
+    BTreeLeafNode *node,
+    uint32_t key,
+    RecordLocation location
+);
+
+/*
+ * Splits a full leaf node into two leaves.
+ *
+ * The original node becomes the left leaf.
+ * The new node receives the right half.
+ *
+ * Returns 0 on success, -1 on failure.
+ */
+int btree_leaf_node_split(
+    BTreeLeafNode *left,
+    BTreeLeafNode *right,
+    uint32_t new_right_page_id
+);
+
+int btree_leaf_node_split_with_entry(
+    BTreeLeafNode *left,
+    BTreeLeafNode *right,
+    uint32_t new_right_page_id,
+    uint32_t key,
+    RecordLocation location
+);
+
+int btree_internal_node_insert(
+    BTreeInternalNode *node,
+    uint32_t key,
+    uint32_t right_child_page_id
+);
+
+int btree_internal_node_split(
+    BTreeInternalNode *left,
+    BTreeInternalNode *right,
+    uint32_t *promoted_key
 );
 
 #endif
