@@ -2,6 +2,7 @@
 #define BTREE_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include "common.h"
 #include "pager.h"
 #include "database.h"
@@ -297,6 +298,26 @@ int btree_internal_node_split(
     BTreeInternalNode *left,
     BTreeInternalNode *right,
     uint32_t *promoted_key
+);
+
+
+/*
+ * Retrieve keys in the inclusive range [start_key, end_key].
+ *
+ * Results are written in ascending order, up to capacity entries.
+ * keys and locations must each point to arrays of at least capacity
+ * elements. result_count receives the number of entries written.
+ *
+ * Returns 0 on success, -1 on invalid input or I/O/corruption error.
+ */
+int btree_range_search(
+    Database *db,
+    uint32_t start_key,
+    uint32_t end_key,
+    uint32_t *keys,
+    RecordLocation *locations,
+    size_t capacity,
+    size_t *result_count
 );
 
 #endif

@@ -443,6 +443,364 @@ static int test_btree_root_split(void) {
     return 0;
 }
 
+
+/*
+ * Verify inclusive B+ Tree range scans, including scans across linked leaves.
+ */
+static int test_btree_range_search(void) {
+    const char *filename = "data/btree_range_test.db";
+    Database db;
+
+    printf("\n====================================\n");
+    printf("       B+ TREE RANGE QUERY TEST\n");
+    printf("====================================\n");
+
+    remove(filename);
+
+    if (database_create(&db, filename) != 0 ||
+        btree_initialize(&db) != 0) {
+        printf("Database/tree initialization failed.\n");
+        return -1;
+    }
+
+    /* 409 keys force a leaf split, so some ranges cross leaf boundaries. */
+    for (uint32_t key = 1; key <= 409; key++) {
+        RecordLocation location = {
+            .page_id = 2000,
+            .slot_id = (uint16_t)key
+        };
+
+        if (btree_insert(&db, key, location) != 0) {
+            printf("Insertion failed for key %u.\n", key);
+            database_close(&db);
+            return -1;
+        }
+    }
+    printf("Inserted 409 keys across multiple leaf pages.\n");
+
+    uint32_t result_keys[64];
+    RecordLocation result_locations[64];
+    size_t count = 0;
+
+    /* Test 1: Range contained within one leaf. */
+    if (btree_range_search(&db, 10, 30, result_keys,
+                           result_locations, 64, &count) != 0 ||
+        count != 21) {
+        printf("Single-leaf range query failed (count=%zu).\n", count);
+        database_close(&db);
+        return -1;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        uint32_t expected = (uint32_t)(10 + i);
+        if (result_keys[i] != expected ||
+            result_locations[i].page_id != 2000 ||
+            result_locations[i].slot_id != expected) {
+            printf("Incorrect result in single-leaf range query.\n");
+            database_close(&db);
+            return -1;
+        }
+    }
+    printf("Single-leaf range [10, 30] passed.\n");
+
+    /* Test 2: Range crosses the split between the two leaves. */
+    if (btree_range_search(&db, 190, 220, result_keys,
+                           result_locations, 64, &count) != 0 ||
+        count != 31) {
+        printf("Cross-leaf range query failed (count=%zu).\n", count);
+        database_close(&db);
+        return -1;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        if (result_keys[i] != (uint32_t)(190 + i)) {
+            printf("Cross-leaf results are missing or out of order.\n");
+            database_close(&db);
+            return -1;
+        }
+    }
+    printf("Cross-leaf range [190, 220] passed.\n");
+
+    /* Test 3: No keys in range. */
+    if (btree_range_search(&db, 500, 600, result_keys,
+                           result_locations, 64, &count) != 0 ||
+        count != 0) {
+        printf("Empty range query failed (count=%zu).\n", count);
+        database_close(&db);
+        return -1;
+    }
+    printf("Empty-result range passed.\n");
+
+    /* Test 4: Lower bound below the smallest key. */
+    if (btree_range_search(&db, 0, 3, result_keys,
+                           result_locations, 64, &count) != 0 ||
+        count != 3 || result_keys[0] != 1 ||
+        result_keys[1] != 2 || result_keys[2] != 3) {
+        printf("Lower-bound edge case failed.\n");
+        database_close(&db);
+        return -1;
+    }
+    printf("Lower-bound edge case passed.\n");
+
+    /* Test 5: Upper bound above the largest key. */
+    if (btree_range_search(&db, 407, 500, result_keys,
+                           result_locations, 64, &count) != 0 ||
+        count != 3 || result_keys[0] != 407 ||
+        result_keys[1] != 408 || result_keys[2] != 409) {
+        printf("Upper-bound edge case failed.\n");
+        database_close(&db);
+        return -1;
+    }
+    printf("Upper-bound edge case passed.\n");
+
+    /* Test 6: Output capacity limits the number of returned entries. */
+    if (btree_range_search(&db, 100, 200, result_keys,
+                           result_locations, 5, &count) != 0 ||
+        count != 5) {
+        printf("Result-capacity test failed (count=%zu).\n", count);
+        database_close(&db);
+        return -1;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        if (result_keys[i] != (uint32_t)(100 + i)) {
+            printf("Capacity-limited results are incorrect.\n");
+            database_close(&db);
+            return -1;
+        }
+    }
+    printf("Result-capacity test passed.\n");
+
+    /* Test 7: Verify range scans after reopening the database. */
+    if (database_close(&db) != 0 ||
+        database_open(&db, filename) != 0) {
+        printf("Database close/reopen failed.\n");
+        return -1;
+    }
+
+    if (btree_range_search(&db, 190, 220, result_keys,
+                           result_locations, 64, &count) != 0 ||
+        count != 31) {
+        printf("Range query persistence test failed.\n");
+        database_close(&db);
+        return -1;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        if (result_keys[i] != (uint32_t)(190 + i)) {
+            printf("Persisted range results are incorrect.\n");
+            database_close(&db);
+            return -1;
+        }
+    }
+
+    if (database_close(&db) != 0) {
+        printf("Database close after range tests failed.\n");
+        return -1;
+    }
+
+    printf("Range query persistence test passed.\n");
+    printf("All B+ Tree range query tests passed!\n");
+    return 0;
+}
+
+
+/*
+ * Force an already-full internal root to split.
+ *
+ * A synthetic but structurally valid root is assembled with 510 separator
+ * keys and 511 leaf children. One further insertion must create a new root.
+ */
+static int test_btree_internal_root_split(void) {
+    const char *filename = "data/btree_internal_root_split_test.db";
+    Database db;
+
+    printf("\n====================================\n");
+    printf("     B+ TREE INTERNAL ROOT SPLIT\n");
+    printf("====================================\n");
+
+    remove(filename);
+
+    if (database_create(&db, filename) != 0 ||
+        btree_initialize(&db) != 0) {
+        printf("Database/tree initialization failed.\n");
+        return -1;
+    }
+
+    uint32_t old_root_id = db.root_page_id;
+    BTreeInternalNode root;
+    btree_internal_node_init(&root, BTREE_INVALID_PAGE_ID);
+    root.header.num_keys = BTREE_MAX_INTERNAL_KEYS;
+
+    /*
+     * Separators: 2, 4, 6, ..., 1020.
+     * Child leaves: 1, 3, 5, ..., 1021.
+     */
+    for (uint16_t i = 0; i < BTREE_MAX_INTERNAL_KEYS; i++) {
+        root.keys[i] = (uint32_t)(2 * (i + 1));
+    }
+
+    for (uint16_t i = 0; i <= BTREE_MAX_INTERNAL_KEYS; i++) {
+        uint32_t child_page_id;
+
+        if (pager_allocate_page(&db.pager, &child_page_id) != 0) {
+            printf("Could not allocate child page %u.\n", i);
+            database_close(&db);
+            return -1;
+        }
+
+        root.children[i] = child_page_id;
+
+        BTreeLeafNode leaf;
+        btree_leaf_node_init(&leaf, old_root_id);
+        leaf.header.num_keys = 1;
+        leaf.keys[0] = (uint32_t)(2 * i + 1);
+        leaf.locations[0].page_id = 1000 + i;
+        leaf.locations[0].slot_id = i;
+
+        if (btree_write_leaf_node(&db.pager, child_page_id, &leaf) != 0) {
+            printf("Could not write child leaf %u.\n", i);
+            database_close(&db);
+            return -1;
+        }
+    }
+
+    if (btree_write_internal_node(&db.pager, old_root_id, &root) != 0) {
+        printf("Could not write full internal root.\n");
+        database_close(&db);
+        return -1;
+    }
+
+    printf("Constructed full internal root with 510 keys and 511 children.\n");
+
+    /* This insertion must split the full internal root before descending. */
+    RecordLocation new_location = {
+        .page_id = 2000,
+        .slot_id = 1
+    };
+
+    if (btree_insert(&db, 1023, new_location) != 0) {
+        printf("Insertion triggering internal root split failed.\n");
+        database_close(&db);
+        return -1;
+    }
+
+    if (db.root_page_id == old_root_id) {
+        printf("Root page ID did not change after internal root split.\n");
+        database_close(&db);
+        return -1;
+    }
+
+    BTreeInternalNode new_root;
+    BTreeInternalNode left;
+    BTreeInternalNode right;
+
+    if (btree_read_internal_node(
+            &db.pager, db.root_page_id, &new_root) != 0 ||
+        new_root.header.num_keys != 1 ||
+        new_root.children[0] != old_root_id ||
+        new_root.children[1] == BTREE_INVALID_PAGE_ID ||
+        btree_read_internal_node(
+            &db.pager, new_root.children[0], &left) != 0 ||
+        btree_read_internal_node(
+            &db.pager, new_root.children[1], &right) != 0) {
+        printf("New three-level tree structure is invalid.\n");
+        database_close(&db);
+        return -1;
+    }
+
+    if (left.header.num_keys != 255 ||
+        right.header.num_keys != 254 ||
+        left.header.parent_page_id != db.root_page_id ||
+        right.header.parent_page_id != db.root_page_id) {
+        printf("Internal root split distribution/parent links are invalid.\n");
+        database_close(&db);
+        return -1;
+    }
+
+    /* Verify that every leaf points to the correct split internal parent. */
+    for (uint16_t i = 0; i <= BTREE_MAX_INTERNAL_KEYS; i++) {
+        uint32_t expected_parent =
+            (i <= 255) ? new_root.children[0] : new_root.children[1];
+        BTreeLeafNode leaf;
+
+        if (btree_read_leaf_node(
+                &db.pager, root.children[i], &leaf) != 0 ||
+            leaf.header.parent_page_id != expected_parent) {
+            printf("Incorrect parent pointer for leaf child %u.\n", i);
+            database_close(&db);
+            return -1;
+        }
+    }
+
+    printf("Internal root split into two internal nodes.\n");
+    printf("New root page: %u; separator: %u\n",
+           db.root_page_id, new_root.keys[0]);
+    printf("Left internal keys: %u; right internal keys: %u\n",
+           left.header.num_keys, right.header.num_keys);
+    printf("All 511 leaf-parent pointers verified.\n");
+
+    /* Verify every original key and the newly inserted key. */
+    for (uint32_t i = 0; i <= BTREE_MAX_INTERNAL_KEYS; i++) {
+        uint32_t key = 2 * i + 1;
+        RecordLocation found;
+
+        if (btree_search(&db, key, &found) != 0 ||
+            found.page_id != 1000 + i ||
+            found.slot_id != i) {
+            printf("Search failed for original key %u.\n", key);
+            database_close(&db);
+            return -1;
+        }
+    }
+
+    RecordLocation found_new;
+    if (btree_search(&db, 1023, &found_new) != 0 ||
+        found_new.page_id != new_location.page_id ||
+        found_new.slot_id != new_location.slot_id) {
+        printf("Newly inserted key was not found.\n");
+        database_close(&db);
+        return -1;
+    }
+
+    printf("All 511 original keys and the new key are searchable.\n");
+
+    if (database_close(&db) != 0 ||
+        database_open(&db, filename) != 0) {
+        printf("Database close/reopen failed.\n");
+        return -1;
+    }
+
+    if (db.root_page_id == old_root_id ||
+        btree_search(&db, 1023, &found_new) != 0) {
+        printf("Root split did not persist after reopening.\n");
+        database_close(&db);
+        return -1;
+    }
+
+    for (uint32_t i = 0; i <= BTREE_MAX_INTERNAL_KEYS; i++) {
+        RecordLocation found;
+        uint32_t key = 2 * i + 1;
+
+        if (btree_search(&db, key, &found) != 0 ||
+            found.page_id != 1000 + i ||
+            found.slot_id != i) {
+            printf("Key %u failed after reopening.\n", key);
+            database_close(&db);
+            return -1;
+        }
+    }
+
+    if (database_close(&db) != 0) {
+        printf("Database close failed.\n");
+        return -1;
+    }
+
+    printf("Three-level tree and root ID persisted after reopening.\n");
+    printf("Internal root split test passed!\n");
+    return 0;
+}
+
 int main(void) {
 
     Database db;
@@ -1441,6 +1799,17 @@ int main(void) {
         printf("\nB+ Tree root split tests failed.\n");
         return 1;
     }
+
+    if (test_btree_range_search() != 0) {
+        printf("\nB+ Tree range query tests failed.\n");
+        return 1;
+    }
+
+    if (test_btree_internal_root_split() != 0) {
+        printf("\nB+ Tree internal root split tests failed.\n");
+        return 1;
+    }
+
 
         // --------------------------------------------------
     // STEP 29: Test B+ Tree leaf node splitting
