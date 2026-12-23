@@ -285,4 +285,29 @@ int btree_context_range_search(
     size_t *result_count
 );
 
+/* Context-based B+ Tree operations */
+int btree_context_initialize(BTree *tree, Database *db);
+
+int btree_context_search(
+    BTree *tree,
+    uint32_t key,
+    RecordLocation *location
+);
+
+int btree_context_insert(
+    BTree *tree,
+    uint32_t key,
+    RecordLocation location
+);
+
+int btree_context_range_search(
+    BTree *tree,
+    uint32_t start_key,
+    uint32_t end_key,
+    uint32_t *keys,
+    RecordLocation *locations,
+    size_t capacity,
+    size_t *result_count
+);
+
 #endif /* BTREE_H */
