@@ -1099,14 +1099,10 @@ static int execute_delete(
  * ENTRY POINT
  * ============================================================ */
 
-int execute_statement(
+static int run_statement(
     Database *db,
     const SQLStatement *statement
 ) {
-    if (db == NULL || statement == NULL) {
-        return execution_error("Invalid execution arguments.");
-    }
-
     switch (statement->type) {
         case STATEMENT_CREATE_TABLE:
             return execute_create_table(db, &statement->data.create_table);
@@ -1125,4 +1121,26 @@ int execute_statement(
     }
 
     return execution_error("Unknown SQL statement.");
+}
+
+int execute_statement(
+    Database *db,
+    const SQLStatement *statement
+) {
+    if (db == NULL || statement == NULL) {
+        return execution_error("Invalid execution arguments.");
+    }
+
+    int result = run_statement(db, statement);
+
+    /*
+     * Each statement's changes are written to the file as soon as it
+     * finishes, so they are not lost if the program is stopped later.
+     */
+    if (statement->type != STATEMENT_SELECT &&
+        pager_flush(&db->pager) != 0) {
+        return execution_error("Could not write changes to disk.");
+    }
+
+    return result;
 }

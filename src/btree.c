@@ -475,19 +475,20 @@ int btree_read_internal_node(
         return -1;
     }
 
-    uint8_t buffer[MINIDB_PAGE_SIZE];
+    /* The node is decoded directly from the buffer pool. */
+    const uint8_t *data = pager_pin_page(pager, page_id);
 
-    /* Read the page from disk. */
-    if (pager_read_page(pager, page_id, buffer) != 0) {
+    if (data == NULL) {
         return -1;
     }
 
-    /* Deserialize the page into an internal node. */
-    if (btree_internal_node_deserialize(buffer, node) != 0) {
+    int result = btree_internal_node_deserialize(data, node);
+
+    if (pager_unpin_page(pager, page_id) != 0) {
         return -1;
     }
 
-    return 0;
+    return result;
 }
 
 /*
@@ -529,19 +530,20 @@ int btree_read_leaf_node(
         return -1;
     }
 
-    uint8_t buffer[MINIDB_PAGE_SIZE];
+    /* The node is decoded directly from the buffer pool. */
+    const uint8_t *data = pager_pin_page(pager, page_id);
 
-    /* Read the page from disk. */
-    if (pager_read_page(pager, page_id, buffer) != 0) {
+    if (data == NULL) {
         return -1;
     }
 
-    /* Deserialize the page into a leaf node. */
-    if (btree_leaf_node_deserialize(buffer, node) != 0) {
+    int result = btree_leaf_node_deserialize(data, node);
+
+    if (pager_unpin_page(pager, page_id) != 0) {
         return -1;
     }
 
-    return 0;
+    return result;
 }
 
 /*
