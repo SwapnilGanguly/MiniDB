@@ -13,6 +13,7 @@
 #include "tokenizer.h"
 
 #define TEST_DB "data/buffer_pool_test.db"
+#define COPY_DB "data/buffer_pool_copy.db"
 #define DISK_PAGES 64
 
 #define CHECK(condition)                                              \
@@ -269,6 +270,26 @@ static int count_rows(Database *db, const char *table) {
     return rows;
 }
 
+/*
+ * Copy the database file as it is on disk right now and open the copy.
+ * The original cannot be opened twice.
+ */
+static void open_copy(Database *copy) {
+    FILE *source = fopen(TEST_DB, "rb");
+    FILE *target = fopen(COPY_DB, "wb");
+    char buffer[4096];
+    size_t length;
+
+    CHECK(source != NULL && target != NULL);
+
+    while ((length = fread(buffer, 1, sizeof(buffer), source)) > 0) {
+        CHECK(fwrite(buffer, 1, length, target) == length);
+    }
+
+    CHECK(fclose(source) == 0 && fclose(target) == 0);
+    CHECK(database_open(copy, COPY_DB) == 0);
+}
+
 static void test_database_with_few_frames(void) {
     Database db;
     BTree tree;
@@ -319,11 +340,11 @@ static void test_database_with_few_frames(void) {
     CHECK(stats.hits > before.hits);
 
     /*
-     * A finished statement must already be in the file: a second handle
-     * sees it although the first one has not been closed.
+     * A finished statement must already be in the file: a copy of
+     * the file contains it although the database is still open.
      */
     Database other;
-    CHECK(database_open(&other, TEST_DB) == 0);
+    open_copy(&other);
     CHECK(count_rows(&other, "t") == 1);
     CHECK(database_close(&other) == 0);
     CHECK(database_close(&db) == 0);
@@ -348,6 +369,7 @@ static void test_database_with_few_frames(void) {
     fclose(file);
     CHECK(database_open(&db, TEST_DB) != 0);
     remove(TEST_DB);
+    remove(COPY_DB);
     printf("PASS: File size checks\n");
 }
 

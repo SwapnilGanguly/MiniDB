@@ -3,6 +3,7 @@
 
 #include "pager.h"
 
+struct DatabaseLock;
 struct TransactionManager;
 
 /*
@@ -13,8 +14,15 @@ typedef struct {
     uint32_t root_page_id;
     uint32_t catalog_root_page_id;
     struct TransactionManager *transactions;
+
+    /* Coordinates sessions (see session.h). */
+    struct DatabaseLock *lock;
 } Database;
 
+/*
+ * An open database file is locked, so that it cannot be opened a second
+ * time by this or any other process.
+ */
 int database_create(Database *db, const char *filename);
 
 int database_open(Database *db, const char *filename);
