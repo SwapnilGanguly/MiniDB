@@ -64,15 +64,6 @@ void buffer_pool_destroy(BufferPool *pool);
 unsigned char *buffer_pool_fetch(BufferPool *pool, uint32_t page_id);
 
 /*
- * Pin a page whose previous content does not matter. An uncached page
- * is zero-filled instead of being read from disk.
- */
-unsigned char *buffer_pool_fetch_for_overwrite(
-    BufferPool *pool,
-    uint32_t page_id
-);
-
-/*
  * Release one pin. `dirty` must be nonzero if the page was modified.
  * Returns -1 if the page is not pinned.
  */
@@ -83,6 +74,12 @@ int buffer_pool_unpin(BufferPool *pool, uint32_t page_id, int dirty);
  * that could not be written stay dirty, and -1 is returned.
  */
 int buffer_pool_flush(BufferPool *pool);
+
+/*
+ * Drop every page with an ID of first_page_id or higher without writing
+ * it. Returns -1 if one of them is pinned.
+ */
+int buffer_pool_discard_from(BufferPool *pool, uint32_t first_page_id);
 
 void buffer_pool_get_stats(const BufferPool *pool, BufferPoolStats *stats);
 

@@ -183,11 +183,7 @@ static int write_back(BufferPool *pool, Frame *frame) {
     return 0;
 }
 
-static unsigned char *fetch(
-    BufferPool *pool,
-    uint32_t page_id,
-    int read_from_disk
-) {
+unsigned char *buffer_pool_fetch(BufferPool *pool, uint32_t page_id) {
     if (pool == NULL) {
         return NULL;
     }
@@ -228,17 +224,12 @@ static unsigned char *fetch(
         pool->stats.evictions++;
     }
 
-    if (read_from_disk) {
-        /* On failure the frame is left empty, at the head of the list. */
-        if (pool->read_page(pool->context, page_id, frame->data) != 0) {
-            return NULL;
-        }
-
-        pool->stats.disk_reads++;
-    } else {
-        memset(frame->data, 0, MINIDB_PAGE_SIZE);
+    /* On failure the frame is left empty, at the head of the list. */
+    if (pool->read_page(pool->context, page_id, frame->data) != 0) {
+        return NULL;
     }
 
+    pool->stats.disk_reads++;
     lru_remove(pool, index);
 
     frame->page_id = page_id;
@@ -248,17 +239,6 @@ static unsigned char *fetch(
     table_insert(pool, index);
 
     return frame->data;
-}
-
-unsigned char *buffer_pool_fetch(BufferPool *pool, uint32_t page_id) {
-    return fetch(pool, page_id, 1);
-}
-
-unsigned char *buffer_pool_fetch_for_overwrite(
-    BufferPool *pool,
-    uint32_t page_id
-) {
-    return fetch(pool, page_id, 0);
 }
 
 int buffer_pool_unpin(BufferPool *pool, uint32_t page_id, int dirty) {
@@ -307,6 +287,33 @@ int buffer_pool_flush(BufferPool *pool) {
 
     if (result == 0 && header != NO_FRAME) {
         result = write_back(pool, &pool->frames[header]);
+    }
+
+    return result;
+}
+
+int buffer_pool_discard_from(BufferPool *pool, uint32_t first_page_id) {
+    if (pool == NULL) {
+        return -1;
+    }
+
+    int result = 0;
+
+    for (size_t i = 0; i < pool->frame_count; i++) {
+        Frame *frame = &pool->frames[i];
+
+        if (!frame->valid || frame->page_id < first_page_id) {
+            continue;
+        }
+
+        if (frame->pin_count > 0) {
+            result = -1;
+            continue;
+        }
+
+        table_remove(pool, i);
+        frame->valid = 0;
+        frame->dirty = 0;
     }
 
     return result;

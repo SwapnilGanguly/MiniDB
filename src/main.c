@@ -14,6 +14,7 @@
 #include "execution.h"
 #include "parser.h"
 #include "tokenizer.h"
+#include "transaction.h"
 
 #define DEFAULT_DATABASE_FILE "data/minidb.db"
 #define MAX_TOKENS 256
@@ -104,6 +105,7 @@ static void print_help(void) {
         "  SELECT *|column, ... FROM name [WHERE ...];\n"
         "  UPDATE name SET column = value, ... [WHERE ...];\n"
         "  DELETE FROM name [WHERE ...];\n"
+        "  BEGIN;  COMMIT;  ROLLBACK;\n"
         "\n"
         "Shell commands:\n"
         "  .tables          List all tables\n"
@@ -345,6 +347,12 @@ int main(int argc, char **argv) {
     }
 
     size_t failures = run_shell(&db, interactive);
+
+    if (transaction_is_active(&db)) {
+        fflush(stdout);
+        fprintf(stderr, "The open transaction was not committed "
+                        "and is rolled back.\n");
+    }
 
     if (database_close(&db) != 0) {
         return 1;

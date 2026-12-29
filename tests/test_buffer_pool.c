@@ -166,8 +166,7 @@ static void test_dirty_pages(void) {
     data = buffer_pool_fetch(pool, 0);
     data[1] = 1;
     CHECK(buffer_pool_unpin(pool, 0, 1) == 0);
-    data = buffer_pool_fetch_for_overwrite(pool, 5);
-    CHECK(data[0] == 0); /* Not read from disk. */
+    data = buffer_pool_fetch(pool, 5);
     data[1] = 2;
     CHECK(buffer_pool_unpin(pool, 5, 1) == 0);
     CHECK(buffer_pool_flush(pool) == 0);

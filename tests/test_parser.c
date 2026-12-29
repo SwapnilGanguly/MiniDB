@@ -185,6 +185,13 @@ static int run_test(const char *query) {
             printf("Table: %s\n",
                    statement.data.delete_from.table_name);
             break;
+
+        case STATEMENT_BEGIN:
+        case STATEMENT_COMMIT:
+        case STATEMENT_ROLLBACK:
+
+            printf("Statement: transaction control\n");
+            break;
     }
 
     return 0;
@@ -252,6 +259,11 @@ int main(void) {
         "UPDATE t SET age = 25;",
         "DELETE FROM t WHERE id = 1;",
         "DELETE FROM t;",
+        "BEGIN;",
+        "begin transaction;",
+        "COMMIT;",
+        "ROLLBACK TRANSACTION;",
+        "SELECT transaction FROM transaction;",
         "SELECT * FROM t WHERE a >= 1 AND b < 2 OR c <> 'x';"
     };
 
@@ -278,7 +290,9 @@ int main(void) {
         "UPDATE t WHERE id = 1;",
         "UPDATE t SET a > 1;",
         "UPDATE t SET a = 1,;",
-        "DELETE t;"
+        "DELETE t;",
+        "BEGIN 1;",
+        "COMMIT students;"
     };
 
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {

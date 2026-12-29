@@ -16,6 +16,9 @@ typedef enum {
     TOKEN_UPDATE,
     TOKEN_DELETE,
     TOKEN_CREATE,
+    TOKEN_BEGIN,
+    TOKEN_COMMIT,
+    TOKEN_ROLLBACK,
 
     /* SQL clauses */
     TOKEN_TABLE,

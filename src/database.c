@@ -1,5 +1,6 @@
 #include "database.h"
 #include "common.h"
+#include "transaction.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -26,6 +27,31 @@ static uint32_t read_uint32(const unsigned char *buffer) {
          | ((uint32_t)buffer[1] << 8)
          | ((uint32_t)buffer[2] << 16)
          | ((uint32_t)buffer[3] << 24);
+}
+
+/*
+ * Creates the buffer pool and the transaction manager for a database
+ * whose file is open.
+ */
+static int start_services(Database *db) {
+    db->pager.pool = NULL;
+    db->pager.before_change = NULL;
+    db->pager.before_change_context = NULL;
+    db->transactions = NULL;
+
+    if (pager_set_pool_size(
+            &db->pager, BUFFER_POOL_DEFAULT_FRAMES) != 0 ||
+        transaction_manager_create(db) != 0) {
+
+        fprintf(stderr, "Not enough memory to open the database\n");
+
+        buffer_pool_destroy(db->pager.pool);
+        db->pager.pool = NULL;
+
+        return -1;
+    }
+
+    return 0;
 }
 
 /*
@@ -106,12 +132,7 @@ int database_create(Database *db, const char *filename) {
     db->root_page_id = 0;
     db->catalog_root_page_id = 0;
 
-    db->pager.pool = NULL;
-
-    if (pager_set_pool_size(
-            &db->pager, BUFFER_POOL_DEFAULT_FRAMES) != 0) {
-
-        fprintf(stderr, "Could not create the buffer pool\n");
+    if (start_services(db) != 0) {
 
         fclose(db->pager.file);
         db->pager.file = NULL;
@@ -307,12 +328,7 @@ int database_open(Database *db, const char *filename) {
         return -1;
     }
 
-    db->pager.pool = NULL;
-
-    if (pager_set_pool_size(
-            &db->pager, BUFFER_POOL_DEFAULT_FRAMES) != 0) {
-
-        fprintf(stderr, "Could not create the buffer pool\n");
+    if (start_services(db) != 0) {
 
         fclose(db->pager.file);
         db->pager.file = NULL;
@@ -332,9 +348,17 @@ int database_close(Database *db) {
         return -1;
     }
 
-    int result = pager_flush(&db->pager);
+    int result = 0;
 
-    if (result != 0) {
+    if (transaction_is_active(db) && transaction_rollback(db) != 0) {
+        fprintf(stderr, "Failed to roll back the open transaction\n");
+        result = -1;
+    }
+
+    transaction_manager_destroy(db);
+
+    if (pager_flush(&db->pager) != 0) {
+        result = -1;
         fprintf(stderr, "Failed to write all changes to the database\n");
     }
 

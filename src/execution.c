@@ -4,6 +4,7 @@
 #include "catalog.h"
 #include "heap.h"
 #include "record.h"
+#include "transaction.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -513,9 +514,6 @@ static int execute_insert(
     }
 
     if (btree_context_insert(&table.tree, key, location) != 1) {
-        /* Do not leave a row behind that no index entry refers to. */
-        heap_delete(db, table.metadata.schema_page_id, location);
-        save_table_root(&table);
         return execution_error("Could not update the index.");
     }
 
@@ -1013,8 +1011,8 @@ static int run_update(Table *table, UpdateContext *update) {
 
         if (save_table_root(table) != 0 || result != 0) {
             return execution_error(
-                "Could not update a row; %zu of %zu rows were updated.",
-                i, update->rows.count
+                "Could not update row %zu of %zu.",
+                i + 1, update->rows.count
             );
         }
     }
@@ -1065,8 +1063,8 @@ static int run_delete(
                 table->db, table->metadata.schema_page_id,
                 list->rows[i].location) != 0) {
             return execution_error(
-                "Could not delete a row; %zu of %zu rows were deleted.",
-                i, list->count
+                "Could not delete row %zu of %zu.",
+                i + 1, list->count
             );
         }
     }
@@ -1099,6 +1097,56 @@ static int execute_delete(
  * ENTRY POINT
  * ============================================================ */
 
+/* ============================================================
+ * TRANSACTIONS
+ * ============================================================ */
+
+static int rollback_failed(void) {
+    return execution_error(
+        "A rollback failed. Close and reopen the database."
+    );
+}
+
+static int execute_transaction_control(Database *db, StatementType type) {
+    if (type == STATEMENT_BEGIN) {
+        if (transaction_is_active(db)) {
+            return execution_error("A transaction is already active.");
+        }
+
+        if (transaction_begin(db) != 0) {
+            return execution_error("Could not start a transaction.");
+        }
+
+        printf("Transaction started.\n");
+
+        return 0;
+    }
+
+    if (!transaction_is_active(db)) {
+        return execution_error("No transaction is active.");
+    }
+
+    int commit = type == STATEMENT_COMMIT;
+    int result = commit
+        ? transaction_commit(db)
+        : transaction_rollback(db);
+
+    if (transaction_state(db) == TRANSACTION_FAILED) {
+        return rollback_failed();
+    }
+
+    if (result != 0) {
+        return execution_error(
+            "Could not write to disk; the transaction was rolled back."
+        );
+    }
+
+    printf(commit ? "Transaction committed.\n"
+                  : "Transaction rolled back.\n");
+
+    return 0;
+}
+
 static int run_statement(
     Database *db,
     const SQLStatement *statement
@@ -1118,9 +1166,65 @@ static int run_statement(
 
         case STATEMENT_DELETE:
             return execute_delete(db, &statement->data.delete_from);
+
+        case STATEMENT_BEGIN:
+        case STATEMENT_COMMIT:
+        case STATEMENT_ROLLBACK:
+            return execute_transaction_control(db, statement->type);
     }
 
     return execution_error("Unknown SQL statement.");
+}
+
+/*
+ * Run a statement that changes data. It takes effect completely or not
+ * at all, whether or not it is part of a larger transaction.
+ */
+static int run_modifying_statement(
+    Database *db,
+    const SQLStatement *statement
+) {
+    /* Outside BEGIN ... COMMIT, each statement is its own transaction. */
+    if (!transaction_is_active(db)) {
+        if (transaction_begin(db) != 0) {
+            return execution_error("Could not start a transaction.");
+        }
+
+        if (run_statement(db, statement) != 0) {
+            return transaction_rollback(db) == 0
+                ? -1
+                : rollback_failed();
+        }
+
+        if (transaction_commit(db) != 0) {
+            return transaction_state(db) == TRANSACTION_FAILED
+                ? rollback_failed()
+                : execution_error(
+                      "Could not write to disk; "
+                      "the statement was rolled back.");
+        }
+
+        return 0;
+    }
+
+    if (transaction_begin_statement(db) != 0) {
+        return execution_error("Could not start the statement.");
+    }
+
+    int result = run_statement(db, statement);
+
+    if (result == 0 && transaction_end_statement(db) != 0) {
+        result = execution_error(
+            "Out of memory; the statement was rolled back."
+        );
+    }
+
+    if (result != 0 && transaction_is_active(db) &&
+        transaction_rollback_statement(db) != 0) {
+        return rollback_failed();
+    }
+
+    return result;
 }
 
 int execute_statement(
@@ -1131,16 +1235,18 @@ int execute_statement(
         return execution_error("Invalid execution arguments.");
     }
 
-    int result = run_statement(db, statement);
-
-    /*
-     * Each statement's changes are written to the file as soon as it
-     * finishes, so they are not lost if the program is stopped later.
-     */
-    if (statement->type != STATEMENT_SELECT &&
-        pager_flush(&db->pager) != 0) {
-        return execution_error("Could not write changes to disk.");
+    if (transaction_state(db) == TRANSACTION_FAILED) {
+        return rollback_failed();
     }
 
-    return result;
+    switch (statement->type) {
+        case STATEMENT_CREATE_TABLE:
+        case STATEMENT_INSERT:
+        case STATEMENT_UPDATE:
+        case STATEMENT_DELETE:
+            return run_modifying_statement(db, statement);
+
+        default:
+            return run_statement(db, statement);
+    }
 }
