@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +108,7 @@ static void print_help(void) {
         "Shell commands:\n"
         "  .tables          List all tables\n"
         "  .schema [table]  Show table definitions\n"
+        "  .stats           Show buffer pool statistics\n"
         "  .help            Show this help\n"
         "  .exit            Leave MiniDB (also EXIT or QUIT)\n"
     );
@@ -157,6 +159,25 @@ static int print_schema(const TableMetadata *metadata, void *context) {
     return 0;
 }
 
+static void print_stats(const Database *db) {
+    BufferPoolStats stats;
+
+    buffer_pool_get_stats(db->pager.pool, &stats);
+
+    uint64_t accesses = stats.hits + stats.misses;
+
+    printf("Database pages:  %" PRIu32 "\n", db->pager.page_count);
+    printf("Buffer frames:   %zu\n",
+           buffer_pool_frame_count(db->pager.pool));
+    printf("Page accesses:   %" PRIu64 " (%.1f%% from memory)\n",
+           accesses,
+           accesses == 0 ? 0.0 : 100.0 * (double)stats.hits /
+                                 (double)accesses);
+    printf("Evictions:       %" PRIu64 "\n", stats.evictions);
+    printf("Pages read:      %" PRIu64 "\n", stats.disk_reads);
+    printf("Pages written:   %" PRIu64 "\n", stats.disk_writes);
+}
+
 /* Runs a command that starts with a dot. Returns -1 on failure. */
 static int run_shell_command(Database *db, char *line) {
     char *command = strtok(line, " \t\r\n");
@@ -164,6 +185,11 @@ static int run_shell_command(Database *db, char *line) {
 
     if (strcmp(command, ".help") == 0) {
         print_help();
+        return 0;
+    }
+
+    if (strcmp(command, ".stats") == 0) {
+        print_stats(db);
         return 0;
     }
 

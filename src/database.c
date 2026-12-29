@@ -106,6 +106,21 @@ int database_create(Database *db, const char *filename) {
     db->root_page_id = 0;
     db->catalog_root_page_id = 0;
 
+    db->pager.pool = NULL;
+
+    if (pager_set_pool_size(
+            &db->pager, BUFFER_POOL_DEFAULT_FRAMES) != 0) {
+
+        fprintf(stderr, "Could not create the buffer pool\n");
+
+        fclose(db->pager.file);
+        db->pager.file = NULL;
+
+        remove(filename);
+
+        return -1;
+    }
+
     return 0;
 }
 
@@ -265,8 +280,8 @@ int database_open(Database *db, const char *filename) {
     }
 
     /*
-     * Verify that the physical file size matches
-     * the page count stored in the header.
+     * Verify that the file contains every page counted in the header.
+     * Extra pages can follow if the program stopped while adding a page.
      */
     if (fseek(db->pager.file, 0, SEEK_END) != 0) {
 
@@ -281,10 +296,23 @@ int database_open(Database *db, const char *filename) {
     long file_size = ftell(db->pager.file);
 
     if (file_size < 0 ||
-        (uint64_t)file_size !=
+        (uint64_t)file_size <
         (uint64_t)db->pager.page_count * MINIDB_PAGE_SIZE) {
 
-        fprintf(stderr, "Database file size mismatch\n");
+        fprintf(stderr, "Database file is truncated\n");
+
+        fclose(db->pager.file);
+        db->pager.file = NULL;
+
+        return -1;
+    }
+
+    db->pager.pool = NULL;
+
+    if (pager_set_pool_size(
+            &db->pager, BUFFER_POOL_DEFAULT_FRAMES) != 0) {
+
+        fprintf(stderr, "Could not create the buffer pool\n");
 
         fclose(db->pager.file);
         db->pager.file = NULL;
@@ -304,18 +332,23 @@ int database_close(Database *db) {
         return -1;
     }
 
+    int result = pager_flush(&db->pager);
+
+    if (result != 0) {
+        fprintf(stderr, "Failed to write all changes to the database\n");
+    }
+
+    buffer_pool_destroy(db->pager.pool);
+    db->pager.pool = NULL;
+
     if (fclose(db->pager.file) != 0) {
-
-        db->pager.file = NULL;
-
         perror("Failed to close database");
-
-        return -1;
+        result = -1;
     }
 
     db->pager.file = NULL;
 
-    return 0;
+    return result;
 }
 
 /*
@@ -336,25 +369,10 @@ int database_set_root_page_id(Database *db, uint32_t root_page_id) {
         return -1;
     }
 
-    unsigned char buffer[4];
-
-    write_uint32(buffer, root_page_id);
-
-    if (fseek(db->pager.file,
-              HEADER_ROOT_PAGE_ID_OFFSET,
-              SEEK_SET) != 0) {
-        perror("Failed to seek to root page ID");
-        return -1;
-    }
-
-    if (fwrite(buffer, 1, sizeof(buffer), db->pager.file)
-        != sizeof(buffer)) {
-        perror("Failed to write root page ID");
-        return -1;
-    }
-
-    if (fflush(db->pager.file) != 0) {
-        perror("Failed to flush root page ID");
+    if (pager_write_header_field(
+            &db->pager,
+            HEADER_ROOT_PAGE_ID_OFFSET,
+            root_page_id) != 0) {
         return -1;
     }
 
@@ -383,29 +401,10 @@ int database_set_catalog_root_page_id(
         return -1;
     }
 
-    unsigned char buffer[4];
-
-    write_uint32(buffer, catalog_root_page_id);
-
-    if (fseek(
-            db->pager.file,
+    if (pager_write_header_field(
+            &db->pager,
             HEADER_CATALOG_ROOT_PAGE_ID_OFFSET,
-            SEEK_SET) != 0) {
-
-        perror("Failed to seek to catalog root page ID");
-        return -1;
-    }
-
-    if (fwrite(buffer, 1, sizeof(buffer), db->pager.file)
-        != sizeof(buffer)) {
-
-        perror("Failed to write catalog root page ID");
-        return -1;
-    }
-
-    if (fflush(db->pager.file) != 0) {
-
-        perror("Failed to flush catalog root page ID");
+            catalog_root_page_id) != 0) {
         return -1;
     }
 

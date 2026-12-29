@@ -276,16 +276,28 @@ int heap_read(
     uint16_t capacity,
     uint16_t *record_length
 ) {
-    SlottedPage page;
-
-    if (db == NULL || location.page_id == 0 ||
-        pager_read_page(&db->pager, location.page_id, page.data) != 0) {
+    if (db == NULL || location.page_id == 0) {
         return -1;
     }
 
-    return slotted_page_get_record(
-        &page, location.slot_id, buffer, capacity, record_length
+    const unsigned char *data =
+        pager_pin_page(&db->pager, location.page_id);
+
+    if (data == NULL) {
+        return -1;
+    }
+
+    /* A SlottedPage is nothing but the bytes of its page. */
+    int result = slotted_page_get_record(
+        (const SlottedPage *)data, location.slot_id,
+        buffer, capacity, record_length
     );
+
+    if (pager_unpin_page(&db->pager, location.page_id) != 0) {
+        return -1;
+    }
+
+    return result;
 }
 
 int heap_update(

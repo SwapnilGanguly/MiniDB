@@ -4,11 +4,17 @@
 #include <stdio.h>
 #include <stdint.h>
 
+#include "buffer_pool.h"
+
 /*
  * Represents the storage interface for a database.
+ *
+ * All page access goes through the buffer pool. Changes reach the file
+ * when a page is evicted or when pager_flush() is called.
  */
 typedef struct {
     FILE *file;
+    BufferPool *pool;
     uint32_t page_count;
 
     /* First page of the free-page list, or 0 when the list is empty. */
@@ -16,14 +22,39 @@ typedef struct {
 } Pager;
 
 /*
- * Reads a page from the database file.
+ * Creates the buffer pool. If the pager already has one, its pages are
+ * flushed and it is replaced, which also resets the statistics.
+ */
+int pager_set_pool_size(Pager *pager, size_t frame_count);
+
+/*
+ * Writes all modified pages to the database file.
+ */
+int pager_flush(Pager *pager);
+
+/*
+ * Gives read-only access to a cached page without copying it. The
+ * pointer stays valid until the matching pager_unpin_page() call.
+ * Returns NULL on failure.
+ */
+const unsigned char *pager_pin_page(Pager *pager, uint32_t page_id);
+
+int pager_unpin_page(Pager *pager, uint32_t page_id);
+
+/*
+ * Sets one 32-bit field of the database header (page 0).
+ */
+int pager_write_header_field(Pager *pager, size_t offset, uint32_t value);
+
+/*
+ * Copies a page into `buffer`.
  */
 int pager_read_page(Pager *pager,
                     uint32_t page_id,
                     unsigned char *buffer);
 
 /*
- * Writes a page to the database file.
+ * Replaces the content of a page.
  */
 int pager_write_page(Pager *pager,
                      uint32_t page_id,

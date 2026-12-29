@@ -27,119 +27,204 @@ static uint32_t read_uint32(const unsigned char *buffer) {
          | ((uint32_t)buffer[3] << 24);
 }
 
-/*
- * Reads a specific page from the database file.
- */
-int pager_read_page(Pager *pager,
-                    uint32_t page_id,
-                    unsigned char *buffer) {
+/* ============================================================
+ * FILE ACCESS
+ *
+ * Only the buffer pool and page allocation use these functions.
+ * The context is the FILE, which outlives the buffer pool.
+ * ============================================================ */
 
-    if (pager == NULL || pager->file == NULL || buffer == NULL) {
-        return -1;
-    }
-
-    /*
-     * Verify that the requested page exists.
-     */
-    if (page_id >= pager->page_count) {
-        fprintf(stderr, "Invalid page ID: %u\n", page_id);
-        return -1;
-    }
-
-    /*
-     * Calculate the page's position in the file.
-     */
+static int seek_to_page(FILE *file, uint32_t page_id) {
     uint64_t offset = (uint64_t)page_id * MINIDB_PAGE_SIZE;
 
     if (offset > LONG_MAX) {
+        fprintf(stderr, "Database file is too large.\n");
         return -1;
     }
 
-    /*
-     * Move the file pointer to the requested page.
-     */
-    if (fseek(pager->file, (long)offset, SEEK_SET) != 0) {
+    if (fseek(file, (long)offset, SEEK_SET) != 0) {
         perror("Page seek failed");
-        return -1;
-    }
-
-    /*
-     * Read exactly one page.
-     */
-    if (fread(buffer, 1, MINIDB_PAGE_SIZE, pager->file)
-        != MINIDB_PAGE_SIZE) {
-
-        perror("Page read failed");
         return -1;
     }
 
     return 0;
 }
 
-/*
- * Writes a specific page to the database file.
- */
-int pager_write_page(Pager *pager,
-                     uint32_t page_id,
-                     const unsigned char *buffer) {
+static int file_read_page(
+    void *context,
+    uint32_t page_id,
+    unsigned char *data
+) {
+    FILE *file = context;
 
-    if (pager == NULL || pager->file == NULL || buffer == NULL) {
+    if (seek_to_page(file, page_id) != 0) {
         return -1;
     }
 
-    /*
-     * Verify that the requested page exists.
-     */
-    if (page_id >= pager->page_count) {
-        fprintf(stderr, "Invalid page ID: %u\n", page_id);
+    if (fread(data, 1, MINIDB_PAGE_SIZE, file) != MINIDB_PAGE_SIZE) {
+        fprintf(stderr, "Page read failed: %u\n", page_id);
         return -1;
     }
 
-    uint64_t offset = (uint64_t)page_id * MINIDB_PAGE_SIZE;
+    return 0;
+}
 
-    if (offset > LONG_MAX) {
+static int file_write_page(
+    void *context,
+    uint32_t page_id,
+    const unsigned char *data
+) {
+    FILE *file = context;
+
+    if (seek_to_page(file, page_id) != 0) {
         return -1;
     }
 
-    /*
-     * Move to the beginning of the requested page.
-     */
-    if (fseek(pager->file, (long)offset, SEEK_SET) != 0) {
-        perror("Page seek failed");
-        return -1;
-    }
-
-    /*
-     * Write exactly one page.
-     */
-    if (fwrite(buffer, 1, MINIDB_PAGE_SIZE, pager->file)
-        != MINIDB_PAGE_SIZE) {
-
+    if (fwrite(data, 1, MINIDB_PAGE_SIZE, file) != MINIDB_PAGE_SIZE) {
         perror("Page write failed");
         return -1;
     }
 
+    return 0;
+}
+
+/* ============================================================
+ * BUFFER POOL
+ * ============================================================ */
+
+int pager_set_pool_size(Pager *pager, size_t frame_count) {
+    if (pager == NULL || pager->file == NULL) {
+        return -1;
+    }
+
+    if (pager->pool != NULL && pager_flush(pager) != 0) {
+        return -1;
+    }
+
+    BufferPool *pool = buffer_pool_create(
+        frame_count, file_read_page, file_write_page, pager->file
+    );
+
+    if (pool == NULL) {
+        return -1;
+    }
+
+    buffer_pool_destroy(pager->pool);
+    pager->pool = pool;
+
+    return 0;
+}
+
+int pager_flush(Pager *pager) {
+    if (pager == NULL || pager->file == NULL ||
+        buffer_pool_flush(pager->pool) != 0) {
+        return -1;
+    }
+
     if (fflush(pager->file) != 0) {
-        perror("Page flush failed");
+        perror("Database flush failed");
         return -1;
     }
 
     return 0;
 }
+
+/*
+ * Verify that a page exists before touching the buffer pool.
+ */
+static int page_is_accessible(const Pager *pager, uint32_t page_id) {
+    if (pager == NULL || pager->file == NULL || pager->pool == NULL) {
+        return 0;
+    }
+
+    if (page_id >= pager->page_count) {
+        fprintf(stderr, "Invalid page ID: %u\n", page_id);
+        return 0;
+    }
+
+    return 1;
+}
+
+const unsigned char *pager_pin_page(Pager *pager, uint32_t page_id) {
+    if (!page_is_accessible(pager, page_id)) {
+        return NULL;
+    }
+
+    return buffer_pool_fetch(pager->pool, page_id);
+}
+
+int pager_unpin_page(Pager *pager, uint32_t page_id) {
+    return pager == NULL
+        ? -1
+        : buffer_pool_unpin(pager->pool, page_id, 0);
+}
+
+int pager_read_page(Pager *pager,
+                    uint32_t page_id,
+                    unsigned char *buffer) {
+
+    if (buffer == NULL) {
+        return -1;
+    }
+
+    const unsigned char *data = pager_pin_page(pager, page_id);
+
+    if (data == NULL) {
+        return -1;
+    }
+
+    memcpy(buffer, data, MINIDB_PAGE_SIZE);
+
+    return pager_unpin_page(pager, page_id);
+}
+
+int pager_write_page(Pager *pager,
+                     uint32_t page_id,
+                     const unsigned char *buffer) {
+
+    if (buffer == NULL || !page_is_accessible(pager, page_id)) {
+        return -1;
+    }
+
+    unsigned char *data =
+        buffer_pool_fetch_for_overwrite(pager->pool, page_id);
+
+    if (data == NULL) {
+        return -1;
+    }
+
+    memcpy(data, buffer, MINIDB_PAGE_SIZE);
+
+    return buffer_pool_unpin(pager->pool, page_id, 1);
+}
+
+int pager_write_header_field(Pager *pager, size_t offset, uint32_t value) {
+    if (offset > MINIDB_PAGE_SIZE - sizeof(value) ||
+        !page_is_accessible(pager, 0)) {
+        return -1;
+    }
+
+    unsigned char *header = buffer_pool_fetch(pager->pool, 0);
+
+    if (header == NULL) {
+        return -1;
+    }
+
+    write_uint32(header + offset, value);
+
+    return buffer_pool_unpin(pager->pool, 0, 1);
+}
+
+/* ============================================================
+ * PAGE ALLOCATION
+ * ============================================================ */
 
 /*
  * Stores the head of the free list in the database header.
  */
 static int set_free_list_head(Pager *pager, uint32_t page_id) {
-    unsigned char header[MINIDB_PAGE_SIZE];
-
-    if (pager_read_page(pager, 0, header) != 0) {
-        return -1;
-    }
-
-    write_uint32(header + HEADER_FREE_LIST_PAGE_ID_OFFSET, page_id);
-
-    if (pager_write_page(pager, 0, header) != 0) {
+    if (pager_write_header_field(
+            pager, HEADER_FREE_LIST_PAGE_ID_OFFSET, page_id) != 0) {
         return -1;
     }
 
@@ -216,85 +301,31 @@ int pager_allocate_page(Pager *pager, uint32_t *page_id) {
         return reuse_free_page(pager, page_id);
     }
 
-    /*
-     * Determine the ID of the next available page.
-     */
     uint32_t new_page_id = pager->page_count;
 
-    /*
-     * Calculate the expected end position of the file.
-     */
-    uint64_t offset = (uint64_t)new_page_id * MINIDB_PAGE_SIZE;
-
-    if (offset > LONG_MAX) {
+    if (new_page_id == UINT32_MAX) {
         fprintf(stderr, "Database file is too large.\n");
         return -1;
     }
 
     /*
-     * Move to the end of the database file.
+     * Extend the file right away, before the header can count the new
+     * page. The file is therefore never shorter than the header says,
+     * whatever order pages are later evicted in. A crash can leave
+     * uncounted pages at the end, which are simply overwritten here.
      */
-    if (fseek(pager->file, 0, SEEK_END) != 0) {
-        perror("Failed to seek to end of database");
+    const unsigned char new_page[MINIDB_PAGE_SIZE] = {0};
+
+    if (file_write_page(pager->file, new_page_id, new_page) != 0) {
         return -1;
     }
 
-    long file_size = ftell(pager->file);
-
-    if (file_size < 0 || (uint64_t)file_size != offset) {
-        fprintf(stderr, "Database file size is inconsistent.\n");
+    if (pager_write_header_field(
+            pager, HEADER_PAGE_COUNT_OFFSET, new_page_id + 1) != 0) {
         return -1;
     }
 
-    /*
-     * Initialize the newly allocated page with zeros.
-     */
-    unsigned char new_page[MINIDB_PAGE_SIZE] = {0};
-
-    if (fwrite(new_page, 1, MINIDB_PAGE_SIZE, pager->file)
-        != MINIDB_PAGE_SIZE) {
-
-        perror("Failed to allocate new page");
-        return -1;
-    }
-
-    if (fflush(pager->file) != 0) {
-        perror("Failed to flush new page");
-        return -1;
-    }
-
-    /*
-     * Update the page count in the database header.
-     *
-     * Page count is stored at byte offset 16.
-     * It uses a 4-byte little-endian integer.
-     */
-    uint32_t updated_page_count = new_page_id + 1;
-
-    unsigned char count_buffer[4];
-
-    write_uint32(count_buffer, updated_page_count);
-
-    if (fseek(pager->file, HEADER_PAGE_COUNT_OFFSET, SEEK_SET) != 0) {
-        perror("Failed to update database header");
-        return -1;
-    }
-
-    if (fwrite(count_buffer, 1, 4, pager->file) != 4) {
-        perror("Failed to write updated page count");
-        return -1;
-    }
-
-    if (fflush(pager->file) != 0) {
-        perror("Failed to flush database header");
-        return -1;
-    }
-
-    /*
-     * Update in-memory metadata only after successful writes.
-     */
-    pager->page_count = updated_page_count;
-
+    pager->page_count = new_page_id + 1;
     *page_id = new_page_id;
 
     return 0;
