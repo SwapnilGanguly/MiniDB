@@ -57,6 +57,15 @@ static TokenType get_keyword_type(const char *word) {
     if (strcasecmp(word, "CREATE") == 0)
         return TOKEN_CREATE;
 
+    if (strcasecmp(word, "BEGIN") == 0)
+        return TOKEN_BEGIN;
+
+    if (strcasecmp(word, "COMMIT") == 0)
+        return TOKEN_COMMIT;
+
+    if (strcasecmp(word, "ROLLBACK") == 0)
+        return TOKEN_ROLLBACK;
+
     if (strcasecmp(word, "TABLE") == 0)
         return TOKEN_TABLE;
 
@@ -381,6 +390,9 @@ const char *token_type_to_string(TokenType type) {
         case TOKEN_UPDATE: return "UPDATE";
         case TOKEN_DELETE: return "DELETE";
         case TOKEN_CREATE: return "CREATE";
+        case TOKEN_BEGIN: return "BEGIN";
+        case TOKEN_COMMIT: return "COMMIT";
+        case TOKEN_ROLLBACK: return "ROLLBACK";
 
         case TOKEN_TABLE: return "TABLE";
         case TOKEN_FROM: return "FROM";

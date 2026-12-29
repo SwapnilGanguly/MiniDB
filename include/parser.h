@@ -18,7 +18,10 @@ typedef enum {
     STATEMENT_INSERT,
     STATEMENT_SELECT,
     STATEMENT_UPDATE,
-    STATEMENT_DELETE
+    STATEMENT_DELETE,
+    STATEMENT_BEGIN,
+    STATEMENT_COMMIT,
+    STATEMENT_ROLLBACK
 } StatementType;
 
 /* Supported column data types. */

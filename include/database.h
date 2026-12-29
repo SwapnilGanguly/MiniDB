@@ -3,6 +3,8 @@
 
 #include "pager.h"
 
+struct TransactionManager;
+
 /*
  * Represents an open MiniDB database.
  */
@@ -10,12 +12,17 @@ typedef struct {
     Pager pager;
     uint32_t root_page_id;
     uint32_t catalog_root_page_id;
+    struct TransactionManager *transactions;
 } Database;
 
 int database_create(Database *db, const char *filename);
 
 int database_open(Database *db, const char *filename);
 
+/*
+ * Closes the database. A transaction that is still active is rolled
+ * back.
+ */
 int database_close(Database *db);
 
 /*

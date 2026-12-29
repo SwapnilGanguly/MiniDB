@@ -178,16 +178,36 @@ int pager_read_page(Pager *pager,
     return pager_unpin_page(pager, page_id);
 }
 
+/*
+ * Pin a page in order to change it, after giving the transaction
+ * manager the chance to save its current content.
+ */
+static unsigned char *pin_for_change(Pager *pager, uint32_t page_id) {
+    if (!page_is_accessible(pager, page_id)) {
+        return NULL;
+    }
+
+    unsigned char *data = buffer_pool_fetch(pager->pool, page_id);
+
+    if (data != NULL && pager->before_change != NULL &&
+        pager->before_change(
+            pager->before_change_context, page_id, data) != 0) {
+        buffer_pool_unpin(pager->pool, page_id, 0);
+        return NULL;
+    }
+
+    return data;
+}
+
 int pager_write_page(Pager *pager,
                      uint32_t page_id,
                      const unsigned char *buffer) {
 
-    if (buffer == NULL || !page_is_accessible(pager, page_id)) {
+    if (buffer == NULL) {
         return -1;
     }
 
-    unsigned char *data =
-        buffer_pool_fetch_for_overwrite(pager->pool, page_id);
+    unsigned char *data = pin_for_change(pager, page_id);
 
     if (data == NULL) {
         return -1;
@@ -199,12 +219,11 @@ int pager_write_page(Pager *pager,
 }
 
 int pager_write_header_field(Pager *pager, size_t offset, uint32_t value) {
-    if (offset > MINIDB_PAGE_SIZE - sizeof(value) ||
-        !page_is_accessible(pager, 0)) {
+    if (offset > MINIDB_PAGE_SIZE - sizeof(value)) {
         return -1;
     }
 
-    unsigned char *header = buffer_pool_fetch(pager->pool, 0);
+    unsigned char *header = pin_for_change(pager, 0);
 
     if (header == NULL) {
         return -1;

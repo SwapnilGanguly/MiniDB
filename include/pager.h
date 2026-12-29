@@ -7,6 +7,16 @@
 #include "buffer_pool.h"
 
 /*
+ * Called with a page's current content just before it is changed.
+ * A nonzero return value prevents the change.
+ */
+typedef int (*PageChangeCallback)(
+    void *context,
+    uint32_t page_id,
+    const unsigned char *data
+);
+
+/*
  * Represents the storage interface for a database.
  *
  * All page access goes through the buffer pool. Changes reach the file
@@ -19,6 +29,10 @@ typedef struct {
 
     /* First page of the free-page list, or 0 when the list is empty. */
     uint32_t free_list_page_id;
+
+    /* Lets the transaction manager save before-images. May be NULL. */
+    PageChangeCallback before_change;
+    void *before_change_context;
 } Pager;
 
 /*

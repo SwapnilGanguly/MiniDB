@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <limits.h>
@@ -686,6 +687,31 @@ static int parse_delete(
 
 
 /*
+ * Parse BEGIN, COMMIT and ROLLBACK, optionally followed by TRANSACTION.
+ *
+ * TRANSACTION is not a reserved word, so it can still be used as the
+ * name of a table or column.
+ */
+static int parse_transaction(
+    Parser *parser,
+    SQLStatement *statement,
+    StatementType type
+) {
+
+    statement->type = type;
+
+    advance(parser);
+
+    if (check(parser, TOKEN_IDENTIFIER) &&
+        strcasecmp(current_token(parser)->value, "TRANSACTION") == 0) {
+        advance(parser);
+    }
+
+    return 0;
+}
+
+
+/*
  * Main parser entry point.
  */
 int parse_tokens(
@@ -737,6 +763,18 @@ int parse_tokens(
     } else if (check(&parser, TOKEN_DELETE)) {
 
         result = parse_delete(&parser, statement);
+
+    } else if (check(&parser, TOKEN_BEGIN)) {
+
+        result = parse_transaction(&parser, statement, STATEMENT_BEGIN);
+
+    } else if (check(&parser, TOKEN_COMMIT)) {
+
+        result = parse_transaction(&parser, statement, STATEMENT_COMMIT);
+
+    } else if (check(&parser, TOKEN_ROLLBACK)) {
+
+        result = parse_transaction(&parser, statement, STATEMENT_ROLLBACK);
 
     } else {
 
