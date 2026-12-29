@@ -1,5 +1,6 @@
 #include "buffer_pool.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -22,6 +23,14 @@ typedef struct {
 } Frame;
 
 struct BufferPool {
+    /*
+     * Protects all fields below, and the file position used by the
+     * read and write functions. The content of a pinned page is not
+     * covered: the database lock ensures that pages change only while
+     * nobody else is using them.
+     */
+    pthread_mutex_t mutex;
+
     Frame *frames;
     size_t frame_count;
 
@@ -129,6 +138,11 @@ BufferPool *buffer_pool_create(
         return NULL;
     }
 
+    if (pthread_mutex_init(&pool->mutex, NULL) != 0) {
+        free(pool);
+        return NULL;
+    }
+
     pool->frames = calloc(frame_count, sizeof(*pool->frames));
     pool->buckets = calloc(frame_count, sizeof(*pool->buckets));
 
@@ -158,6 +172,7 @@ void buffer_pool_destroy(BufferPool *pool) {
         return;
     }
 
+    pthread_mutex_destroy(&pool->mutex);
     free(pool->frames);
     free(pool->buckets);
     free(pool);
@@ -183,11 +198,9 @@ static int write_back(BufferPool *pool, Frame *frame) {
     return 0;
 }
 
-unsigned char *buffer_pool_fetch(BufferPool *pool, uint32_t page_id) {
-    if (pool == NULL) {
-        return NULL;
-    }
+/* The functions below expect the mutex to be held. */
 
+static unsigned char *fetch_page(BufferPool *pool, uint32_t page_id) {
     size_t index = find_frame(pool, page_id);
 
     if (index != NO_FRAME) {
@@ -241,11 +254,7 @@ unsigned char *buffer_pool_fetch(BufferPool *pool, uint32_t page_id) {
     return frame->data;
 }
 
-int buffer_pool_unpin(BufferPool *pool, uint32_t page_id, int dirty) {
-    if (pool == NULL) {
-        return -1;
-    }
-
+static int unpin_page(BufferPool *pool, uint32_t page_id, int dirty) {
     size_t index = find_frame(pool, page_id);
 
     if (index == NO_FRAME || pool->frames[index].pin_count == 0) {
@@ -265,11 +274,7 @@ int buffer_pool_unpin(BufferPool *pool, uint32_t page_id, int dirty) {
     return 0;
 }
 
-int buffer_pool_flush(BufferPool *pool) {
-    if (pool == NULL) {
-        return -1;
-    }
-
+static int flush_pages(BufferPool *pool) {
     int result = 0;
 
     /*
@@ -292,11 +297,7 @@ int buffer_pool_flush(BufferPool *pool) {
     return result;
 }
 
-int buffer_pool_discard_from(BufferPool *pool, uint32_t first_page_id) {
-    if (pool == NULL) {
-        return -1;
-    }
-
+static int discard_pages(BufferPool *pool, uint32_t first_page_id) {
     int result = 0;
 
     for (size_t i = 0; i < pool->frame_count; i++) {
@@ -319,15 +320,69 @@ int buffer_pool_discard_from(BufferPool *pool, uint32_t first_page_id) {
     return result;
 }
 
-void buffer_pool_get_stats(const BufferPool *pool, BufferPoolStats *stats) {
+/* ============================================================
+ * PUBLIC INTERFACE
+ * ============================================================ */
+
+unsigned char *buffer_pool_fetch(BufferPool *pool, uint32_t page_id) {
+    if (pool == NULL) {
+        return NULL;
+    }
+
+    pthread_mutex_lock(&pool->mutex);
+    unsigned char *data = fetch_page(pool, page_id);
+    pthread_mutex_unlock(&pool->mutex);
+
+    return data;
+}
+
+int buffer_pool_unpin(BufferPool *pool, uint32_t page_id, int dirty) {
+    if (pool == NULL) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&pool->mutex);
+    int result = unpin_page(pool, page_id, dirty);
+    pthread_mutex_unlock(&pool->mutex);
+
+    return result;
+}
+
+int buffer_pool_flush(BufferPool *pool) {
+    if (pool == NULL) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&pool->mutex);
+    int result = flush_pages(pool);
+    pthread_mutex_unlock(&pool->mutex);
+
+    return result;
+}
+
+int buffer_pool_discard_from(BufferPool *pool, uint32_t first_page_id) {
+    if (pool == NULL) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&pool->mutex);
+    int result = discard_pages(pool, first_page_id);
+    pthread_mutex_unlock(&pool->mutex);
+
+    return result;
+}
+
+void buffer_pool_get_stats(BufferPool *pool, BufferPoolStats *stats) {
     if (stats == NULL) {
         return;
     }
 
-    if (pool == NULL) {
-        memset(stats, 0, sizeof(*stats));
-    } else {
+    memset(stats, 0, sizeof(*stats));
+
+    if (pool != NULL) {
+        pthread_mutex_lock(&pool->mutex);
         *stats = pool->stats;
+        pthread_mutex_unlock(&pool->mutex);
     }
 }
 

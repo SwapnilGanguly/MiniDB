@@ -2,7 +2,7 @@
 CC = gcc
 
 # Compiler flags
-CFLAGS = -Wall -Wextra -Werror -std=c11 -O2 -g -Iinclude
+CFLAGS = -Wall -Wextra -Werror -std=c11 -O2 -g -pthread -Iinclude
 
 # Extra flags for `make sanitize`
 SANITIZE_FLAGS = -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -64,8 +64,13 @@ $(addprefix run-,$(TESTS)): run-test_%: $(BUILD_DIR)/test_%
 sanitize:
 	$(MAKE) test BUILD_DIR=build/sanitize CFLAGS="$(CFLAGS) $(SANITIZE_FLAGS)"
 
+# Run the multi-threaded test with ThreadSanitizer, which finds data races
+sanitize-threads:
+	$(MAKE) run-test_concurrency BUILD_DIR=build/tsan \
+		CFLAGS="$(CFLAGS) -fsanitize=thread"
+
 # Remove compiled files
 clean:
 	rm -rf $(BUILD_DIR)
 
-.PHONY: all run test sanitize clean $(addprefix run-,$(TESTS))
+.PHONY: all run test sanitize sanitize-threads clean $(addprefix run-,$(TESTS))

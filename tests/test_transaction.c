@@ -14,6 +14,7 @@
 #include "transaction.h"
 
 #define TEST_DB "data/transaction_test.db"
+#define COPY_DB "data/transaction_copy.db"
 
 #define CHECK(condition)                                              \
     do {                                                              \
@@ -117,6 +118,26 @@ static void check_unchanged(const Snapshot *before) {
 
 /* ------------------------------------------------------------------ */
 
+/*
+ * Copy the database file as it is on disk right now and open the copy.
+ * The original cannot be opened twice.
+ */
+static void open_copy(Database *copy) {
+    FILE *source = fopen(TEST_DB, "rb");
+    FILE *target = fopen(COPY_DB, "wb");
+    char buffer[4096];
+    size_t length;
+
+    CHECK(source != NULL && target != NULL);
+
+    while ((length = fread(buffer, 1, sizeof(buffer), source)) > 0) {
+        CHECK(fwrite(buffer, 1, length, target) == length);
+    }
+
+    CHECK(fclose(source) == 0 && fclose(target) == 0);
+    CHECK(database_open(copy, COPY_DB) == 0);
+}
+
 static void test_commit_and_rollback(void) {
     CHECK(transaction_state(&db) == TRANSACTION_NONE);
 
@@ -145,13 +166,13 @@ static void test_commit_and_rollback(void) {
 
     /* ...but they are not in the file before COMMIT. */
     Database other;
-    CHECK(database_open(&other, TEST_DB) == 0);
+    open_copy(&other);
     CHECK(totals_of(&other, "t").sum == 10);
     CHECK(database_close(&other) == 0);
 
     CHECK(run("COMMIT;") == 0);
     CHECK(transaction_state(&db) == TRANSACTION_COMMITTED);
-    CHECK(database_open(&other, TEST_DB) == 0);
+    open_copy(&other);
     CHECK(totals_of(&other, "t").sum == 31);
     CHECK(database_close(&other) == 0);
 
@@ -490,6 +511,7 @@ int main(void) {
 
     CHECK(database_close(&db) == 0);
     remove(TEST_DB);
+    remove(COPY_DB);
     printf("\nALL TRANSACTION TESTS PASSED!\n");
 
     return 0;

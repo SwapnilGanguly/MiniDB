@@ -17,6 +17,9 @@
  * - When a frame is needed, the least recently used unpinned page is
  *   evicted.
  *
+ * The functions may be called from several threads at once. The caller
+ * must make sure that a page is not modified while others use it.
+ *
  * The pool knows nothing about files. It loads and stores pages through
  * the two functions supplied to buffer_pool_create().
  */
@@ -81,7 +84,7 @@ int buffer_pool_flush(BufferPool *pool);
  */
 int buffer_pool_discard_from(BufferPool *pool, uint32_t first_page_id);
 
-void buffer_pool_get_stats(const BufferPool *pool, BufferPoolStats *stats);
+void buffer_pool_get_stats(BufferPool *pool, BufferPoolStats *stats);
 
 size_t buffer_pool_frame_count(const BufferPool *pool);
 

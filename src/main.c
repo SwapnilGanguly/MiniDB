@@ -11,10 +11,9 @@
 
 #include "catalog.h"
 #include "database.h"
-#include "execution.h"
 #include "parser.h"
+#include "session.h"
 #include "tokenizer.h"
-#include "transaction.h"
 
 #define DEFAULT_DATABASE_FILE "data/minidb.db"
 #define MAX_TOKENS 256
@@ -62,7 +61,7 @@ static int buffer_is_blank(const StatementBuffer *buffer) {
     return 1;
 }
 
-static int run_sql(Database *db, const char *sql) {
+static int run_sql(Session *session, const char *sql) {
     static Token tokens[MAX_TOKENS];
     static SQLStatement statement;
 
@@ -90,7 +89,7 @@ static int run_sql(Database *db, const char *sql) {
         return -1;
     }
 
-    return execute_statement(db, &statement);
+    return session_execute(session, &statement);
 }
 
 /* ============================================================
@@ -244,7 +243,7 @@ static int is_exit_command(const char *line) {
  * ============================================================ */
 
 /* Returns the number of statements and commands that failed. */
-static size_t run_shell(Database *db, int interactive) {
+static size_t run_shell(Session *session, int interactive) {
     StatementBuffer buffer = {0};
     char *line = NULL;
     size_t line_capacity = 0;
@@ -276,7 +275,7 @@ static size_t run_shell(Database *db, int interactive) {
             }
 
             if (*start == '.') {
-                if (run_shell_command(db, start) != 0) {
+                if (run_shell_command(session->db, start) != 0) {
                     failures++;
                 }
                 continue;
@@ -294,7 +293,7 @@ static size_t run_shell(Database *db, int interactive) {
             if (*c == '\'') {
                 buffer.in_string = !buffer.in_string;
             } else if (*c == ';' && !buffer.in_string) {
-                if (run_sql(db, buffer.text) != 0) {
+                if (run_sql(session, buffer.text) != 0) {
                     failures++;
                 }
                 buffer_clear(&buffer);
@@ -304,7 +303,7 @@ static size_t run_shell(Database *db, int interactive) {
 
     /* Accept a final statement without a semicolon from a script. */
     if (!interactive && !buffer_is_blank(&buffer) &&
-        run_sql(db, buffer.text) != 0) {
+        run_sql(session, buffer.text) != 0) {
         failures++;
     }
 
@@ -346,15 +345,21 @@ int main(int argc, char **argv) {
                exists ? "opened" : "created", filename);
     }
 
-    size_t failures = run_shell(&db, interactive);
+    Session session;
 
-    if (transaction_is_active(&db)) {
+    session_open(&session, &db);
+
+    size_t failures = run_shell(&session, interactive);
+
+    if (session.in_transaction) {
         fflush(stdout);
         fprintf(stderr, "The open transaction was not committed "
                         "and is rolled back.\n");
     }
 
-    if (database_close(&db) != 0) {
+    int closed = session_close(&session);
+
+    if (database_close(&db) != 0 || closed != 0) {
         return 1;
     }
 

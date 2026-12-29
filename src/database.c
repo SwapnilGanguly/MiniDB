@@ -1,10 +1,16 @@
+/* For fileno() and flock(). */
+#define _DEFAULT_SOURCE
+
 #include "database.h"
 #include "common.h"
+#include "lock.h"
 #include "transaction.h"
 
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <errno.h>
+#include <sys/file.h>
 
 /*
  * Stores a 32-bit integer in little-endian format.
@@ -30,7 +36,27 @@ static uint32_t read_uint32(const unsigned char *buffer) {
 }
 
 /*
- * Creates the buffer pool and the transaction manager for a database
+ * Locks the database file against being opened twice. Two programs with
+ * separate buffer pools would overwrite each other's changes. The
+ * operating system removes the lock when the file is closed, even if
+ * the program crashes.
+ */
+static int lock_file(FILE *file) {
+    if (flock(fileno(file), LOCK_EX | LOCK_NB) == 0) {
+        return 0;
+    }
+
+    if (errno == EWOULDBLOCK) {
+        fprintf(stderr, "The database is already in use\n");
+    } else {
+        perror("Could not lock the database file");
+    }
+
+    return -1;
+}
+
+/*
+ * Creates the buffer pool, transaction manager and lock for a database
  * whose file is open.
  */
 static int start_services(Database *db) {
@@ -38,13 +64,16 @@ static int start_services(Database *db) {
     db->pager.before_change = NULL;
     db->pager.before_change_context = NULL;
     db->transactions = NULL;
+    db->lock = NULL;
 
     if (pager_set_pool_size(
             &db->pager, BUFFER_POOL_DEFAULT_FRAMES) != 0 ||
-        transaction_manager_create(db) != 0) {
+        transaction_manager_create(db) != 0 ||
+        (db->lock = lock_create()) == NULL) {
 
         fprintf(stderr, "Not enough memory to open the database\n");
 
+        transaction_manager_destroy(db);
         buffer_pool_destroy(db->pager.pool);
         db->pager.pool = NULL;
 
@@ -71,6 +100,12 @@ int database_create(Database *db, const char *filename) {
 
     if (db->pager.file == NULL) {
         perror("Database creation failed");
+        return -1;
+    }
+
+    if (lock_file(db->pager.file) != 0) {
+        fclose(db->pager.file);
+        db->pager.file = NULL;
         return -1;
     }
 
@@ -158,6 +193,12 @@ int database_open(Database *db, const char *filename) {
 
     if (db->pager.file == NULL) {
         perror("Database opening failed");
+        return -1;
+    }
+
+    if (lock_file(db->pager.file) != 0) {
+        fclose(db->pager.file);
+        db->pager.file = NULL;
         return -1;
     }
 
@@ -364,6 +405,9 @@ int database_close(Database *db) {
 
     buffer_pool_destroy(db->pager.pool);
     db->pager.pool = NULL;
+
+    lock_destroy(db->lock);
+    db->lock = NULL;
 
     if (fclose(db->pager.file) != 0) {
         perror("Failed to close database");
