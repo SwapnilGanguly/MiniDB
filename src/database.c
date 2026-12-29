@@ -3,6 +3,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 /*
  * Stores a 32-bit integer in little-endian format.
@@ -63,7 +64,14 @@ int database_create(Database *db, const char *filename) {
                  MINIDB_PAGE_SIZE);
 
     write_uint32(header + HEADER_PAGE_COUNT_OFFSET, 1);
+
     write_uint32(header + HEADER_ROOT_PAGE_ID_OFFSET, 0);
+
+    /* Catalog is initially empty. */
+    write_uint32(
+        header + HEADER_CATALOG_ROOT_PAGE_ID_OFFSET,
+        0
+    );
 
     /*
      * Write the complete header page to disk.
@@ -94,16 +102,13 @@ int database_create(Database *db, const char *filename) {
     }
 
     db->pager.page_count = 1;
+    db->pager.free_list_page_id = 0;
     db->root_page_id = 0;
-
-    printf("Database created successfully: %s\n", filename);
+    db->catalog_root_page_id = 0;
 
     return 0;
 }
 
-/*
- * Opens an existing database file.
- */
 /*
  * Opens an existing database file.
  */
@@ -209,12 +214,49 @@ int database_open(Database *db, const char *filename) {
         read_uint32(header + HEADER_ROOT_PAGE_ID_OFFSET);
 
     /*
-     * Validate the root page ID.
+     * Validate the B+ Tree root page ID.
      */
     if (db->root_page_id != 0 &&
         db->root_page_id >= db->pager.page_count) {
 
         fprintf(stderr, "Invalid B+ Tree root page ID\n");
+
+        fclose(db->pager.file);
+        db->pager.file = NULL;
+
+        return -1;
+    }
+
+    /*
+     * Retrieve the catalog root page ID.
+     */
+    db->catalog_root_page_id =
+        read_uint32(header + HEADER_CATALOG_ROOT_PAGE_ID_OFFSET);
+
+    /*
+     * Validate the catalog root page ID.
+     */
+    if (db->catalog_root_page_id != 0 &&
+        db->catalog_root_page_id >= db->pager.page_count) {
+
+        fprintf(stderr, "Invalid catalog root page ID\n");
+
+        fclose(db->pager.file);
+        db->pager.file = NULL;
+
+        return -1;
+    }
+
+    /*
+     * Retrieve the free-page list. Files written before the list
+     * existed contain 0 here, which means "empty".
+     */
+    db->pager.free_list_page_id =
+        read_uint32(header + HEADER_FREE_LIST_PAGE_ID_OFFSET);
+
+    if (db->pager.free_list_page_id >= db->pager.page_count) {
+
+        fprintf(stderr, "Invalid free list page ID\n");
 
         fclose(db->pager.file);
         db->pager.file = NULL;
@@ -250,10 +292,6 @@ int database_open(Database *db, const char *filename) {
         return -1;
     }
 
-    printf("Database opened successfully: %s\n", filename);
-    printf("Total pages: %u\n", db->pager.page_count);
-    printf("Root page ID: %u\n", db->root_page_id);
-
     return 0;
 }
 
@@ -277,13 +315,11 @@ int database_close(Database *db) {
 
     db->pager.file = NULL;
 
-    printf("Database closed successfully.\n");
-
     return 0;
 }
 
 /*
- * Updates the B+ Tree root Page ID in the database header.
+ * Updates the B+ Tree root page ID in the database header.
  */
 int database_set_root_page_id(Database *db, uint32_t root_page_id) {
 
@@ -327,3 +363,53 @@ int database_set_root_page_id(Database *db, uint32_t root_page_id) {
     return 0;
 }
 
+/*
+ * Updates the catalog root page ID in the database header.
+ */
+int database_set_catalog_root_page_id(
+    Database *db,
+    uint32_t catalog_root_page_id
+) {
+    if (db == NULL || db->pager.file == NULL) {
+        return -1;
+    }
+
+    /*
+     * Page 0 is reserved for the database header.
+     * A nonzero catalog root must refer to an allocated page.
+     */
+    if (catalog_root_page_id != 0 &&
+        catalog_root_page_id >= db->pager.page_count) {
+        return -1;
+    }
+
+    unsigned char buffer[4];
+
+    write_uint32(buffer, catalog_root_page_id);
+
+    if (fseek(
+            db->pager.file,
+            HEADER_CATALOG_ROOT_PAGE_ID_OFFSET,
+            SEEK_SET) != 0) {
+
+        perror("Failed to seek to catalog root page ID");
+        return -1;
+    }
+
+    if (fwrite(buffer, 1, sizeof(buffer), db->pager.file)
+        != sizeof(buffer)) {
+
+        perror("Failed to write catalog root page ID");
+        return -1;
+    }
+
+    if (fflush(db->pager.file) != 0) {
+
+        perror("Failed to flush catalog root page ID");
+        return -1;
+    }
+
+    db->catalog_root_page_id = catalog_root_page_id;
+
+    return 0;
+}

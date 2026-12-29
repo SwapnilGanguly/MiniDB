@@ -9,6 +9,7 @@
 typedef struct {
     Pager pager;
     uint32_t root_page_id;
+    uint32_t catalog_root_page_id;
 } Database;
 
 int database_create(Database *db, const char *filename);
@@ -24,6 +25,11 @@ int database_close(Database *db);
 int database_set_root_page_id(
     Database *db,
     uint32_t root_page_id
+);
+
+int database_set_catalog_root_page_id(
+    Database *db,
+    uint32_t catalog_root_page_id
 );
 
 #endif

@@ -1,5 +1,4 @@
 #include "slotted_page.h"
-#include <stdio.h>
 #include <string.h>
 
 /*
@@ -235,7 +234,6 @@ int slotted_page_insert(
     uint32_t available_space = free_end - free_start;
 
     if (required_space > available_space) {
-        printf("Not enough contiguous free space.\n");
         return -1;
     }
 
@@ -281,8 +279,6 @@ int slotted_page_insert(
             ) != 0) {
             return -1;
         }
-
-        printf("Reusing deleted slot ID: %u\n", slot_id);
 
         /*
          * Slot count and directory boundary
@@ -333,8 +329,6 @@ int slotted_page_insert(
             new_record_offset
         );
     }
-
-    printf("Record inserted successfully. Slot ID: %u\n", slot_id);
 
     return slot_id;
 }
@@ -416,8 +410,6 @@ int slotted_page_delete(
     if (slotted_page_set_slot(page, slot_id, &slot) != 0) {
         return -1;
     }
-
-    printf("Record deleted successfully. Slot ID: %u\n", slot_id);
 
     return 0;
 }
@@ -515,7 +507,105 @@ int slotted_page_compact(SlottedPage *page) {
         new_free_end
     );
 
-    printf("Page compaction completed successfully.\n");
+    return 0;
+}
+
+/*
+ * Returns the number of bytes a page can offer once it is compacted.
+ *
+ * Deleted records leave holes in the record area, so this can be larger
+ * than the contiguous gap between the slot directory and the records.
+ */
+int slotted_page_total_free_space(const SlottedPage *page) {
+    if (page == NULL) {
+        return -1;
+    }
+
+    uint16_t num_slots = slotted_page_get_num_slots(page);
+    int32_t free_space =
+        (int32_t)MINIDB_PAGE_SIZE - PAGE_HEADER_SIZE -
+        (int32_t)num_slots * SLOT_SIZE;
+
+    if (free_space < 0) {
+        return -1;
+    }
+
+    for (uint16_t i = 0; i < num_slots; i++) {
+        Slot slot;
+
+        if (slotted_page_get_slot(page, i, &slot) != 0) {
+            return -1;
+        }
+
+        free_space -= slot.length;
+    }
+
+    return free_space < 0 ? -1 : (int)free_space;
+}
+
+/*
+ * Replaces a record while keeping its slot ID, so index entries that
+ * refer to the slot remain correct.
+ *
+ * Returns:
+ *  0  -> Record replaced
+ *  1  -> The new record does not fit; the page is unchanged
+ * -1  -> Invalid input or corrupt page
+ */
+int slotted_page_update(
+    SlottedPage *page,
+    uint16_t slot_id,
+    const unsigned char *record,
+    uint16_t record_length
+) {
+    Slot slot;
+
+    if (page == NULL || record == NULL || record_length == 0 ||
+        slotted_page_get_slot(page, slot_id, &slot) != 0 ||
+        slot.length == 0) {
+        return -1;
+    }
+
+    int free_space = slotted_page_total_free_space(page);
+
+    if (free_space < 0) {
+        return -1;
+    }
+
+    if (record_length > free_space + slot.length) {
+        return 1;
+    }
+
+    /* Work on a copy so that a failure cannot damage the page. */
+    SlottedPage updated = *page;
+    Slot empty = { .offset = 0, .length = 0 };
+
+    if (slotted_page_set_slot(&updated, slot_id, &empty) != 0 ||
+        slotted_page_compact(&updated) != 0) {
+        return -1;
+    }
+
+    uint16_t new_offset = (uint16_t)(
+        slotted_page_get_free_space_end(&updated) - record_length
+    );
+
+    memcpy(&updated.data[new_offset], record, record_length);
+
+    slot.offset = new_offset;
+    slot.length = record_length;
+
+    if (slotted_page_set_slot(&updated, slot_id, &slot) != 0) {
+        return -1;
+    }
+
+    slotted_page_set_header(
+        &updated,
+        slotted_page_get_num_slots(&updated),
+        slotted_page_get_free_space_start(&updated),
+        new_offset
+    );
+
+    *page = updated;
 
     return 0;
 }

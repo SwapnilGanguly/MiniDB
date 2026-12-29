@@ -87,7 +87,8 @@ static TokenType get_keyword_type(const char *word) {
     if (strcasecmp(word, "KEY") == 0)
         return TOKEN_KEY;
 
-    if (strcasecmp(word, "INTEGER") == 0)
+    if (strcasecmp(word, "INTEGER") == 0 ||
+        strcasecmp(word, "INT") == 0)
         return TOKEN_INTEGER_TYPE;
 
     if (strcasecmp(word, "TEXT") == 0)
@@ -169,11 +170,18 @@ int tokenize(
 
         /* ---------------------------------
          * 2. INTEGER NUMBERS
+         *
+         * MiniDB has no arithmetic, so a '-' directly before
+         * a digit always starts a negative number.
          * --------------------------------- */
 
-        if (isdigit(current)) {
+        if (isdigit(current) ||
+            (current == '-' &&
+             isdigit((unsigned char)query[i + 1]))) {
 
             size_t start = i;
+
+            i++;
 
             while (isdigit((unsigned char)query[i])) {
                 i++;

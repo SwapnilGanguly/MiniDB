@@ -95,4 +95,19 @@ int slotted_page_delete(
 int slotted_page_compact(SlottedPage *page);
 
 int slotted_page_validate(const SlottedPage *page);
+
+/* Free bytes available after compaction, or -1 if the page is corrupt. */
+int slotted_page_total_free_space(const SlottedPage *page);
+
+/*
+ * Replaces a record in place, keeping its slot ID.
+ * Returns 0 on success, 1 if it does not fit, -1 on error.
+ */
+int slotted_page_update(
+    SlottedPage *page,
+    uint16_t slot_id,
+    const unsigned char *record,
+    uint16_t record_length
+);
+
 #endif

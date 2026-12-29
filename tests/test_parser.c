@@ -142,34 +142,49 @@ static int run_test(const char *query) {
                 printf("\n");
             }
 
-            if (select->has_where) {
+            if (select->where.condition_count > 0) {
 
                 printf(
                     "WHERE: %s %s ",
-                    select->condition.column,
+                    select->where.conditions[0].column,
                     token_type_to_string(
-                        select->condition.operator
+                        select->where.conditions[0].operator
                     )
                 );
 
-                if (select->condition.value.type == COLUMN_TYPE_INTEGER) {
+                if (select->where.conditions[0].value.type == COLUMN_TYPE_INTEGER) {
 
                     printf(
                         "%lld\n",
-                        (long long)select->condition.value.data.integer_value
+                        (long long)select->where.conditions[0].value.data.integer_value
                     );
 
                 } else {
 
                     printf(
                         "%s\n",
-                        select->condition.value.data.text_value
+                        select->where.conditions[0].value.data.text_value
                     );
                 }
             }
 
             break;
         }
+
+        case STATEMENT_UPDATE:
+
+            printf("Statement: UPDATE\n");
+            printf("Table: %s\n", statement.data.update.table_name);
+            printf("Assignments: %zu\n",
+                   statement.data.update.assignment_count);
+            break;
+
+        case STATEMENT_DELETE:
+
+            printf("Statement: DELETE\n");
+            printf("Table: %s\n",
+                   statement.data.delete_from.table_name);
+            break;
     }
 
     return 0;
@@ -227,6 +242,73 @@ int main(void) {
         "SELECT * FROM users WHERE name = 'Swapnil';"
     ) != 0) {
         failures++;
+    }
+
+    /* Test 7: Statements that must be accepted */
+    const char *valid[] = {
+        "CREATE TABLE t (id INT)",
+        "INSERT INTO t VALUES (-5, 'it''s');",
+        "UPDATE t SET age = 25, name = 'Amit' WHERE id = 1;",
+        "UPDATE t SET age = 25;",
+        "DELETE FROM t WHERE id = 1;",
+        "DELETE FROM t;",
+        "SELECT * FROM t WHERE a >= 1 AND b < 2 OR c <> 'x';"
+    };
+
+    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        if (run_test(valid[i]) != 0) {
+            failures++;
+        }
+    }
+
+    /* Test 8: Statements that must be rejected */
+    const char *invalid[] = {
+        ";",
+        "CREATE TABLE t ();",
+        "CREATE TABLE t (id INT,);",
+        "CREATE TABLE t (id FLOAT);",
+        "INSERT INTO t VALUES ();",
+        "INSERT INTO t VALUES (1,);",
+        "INSERT INTO t VALUES (1) 2;",
+        "INSERT INTO t VALUES (99999999999999999999);",
+        "SELECT FROM t;",
+        "SELECT * FROM t WHERE;",
+        "SELECT * FROM t WHERE a = 1 AND;",
+        "SELECT * FROM t WHERE a 1;",
+        "UPDATE t WHERE id = 1;",
+        "UPDATE t SET a > 1;",
+        "UPDATE t SET a = 1,;",
+        "DELETE t;"
+    };
+
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        if (run_test(invalid[i]) == 0) {
+            printf("FAIL: Invalid SQL was accepted: %s\n", invalid[i]);
+            failures++;
+        }
+    }
+
+    /* Test 9: AND/OR and negative numbers keep their meaning */
+    {
+        Token tokens[64];
+        size_t count;
+        SQLStatement statement;
+        char error[256];
+
+        if (tokenize(
+                "DELETE FROM t WHERE a = -1 AND b = 2 OR c = 3;",
+                tokens, 64, &count) != 0 ||
+            parse_tokens(
+                tokens, count, &statement, error, sizeof(error)) != 0 ||
+            statement.type != STATEMENT_DELETE ||
+            statement.data.delete_from.where.condition_count != 3 ||
+            statement.data.delete_from.where.connectors[0] != TOKEN_AND ||
+            statement.data.delete_from.where.connectors[1] != TOKEN_OR ||
+            statement.data.delete_from.where.conditions[0]
+                .value.data.integer_value != -1) {
+            printf("FAIL: WHERE clause was parsed incorrectly.\n");
+            failures++;
+        }
     }
 
     printf("\n=========================================\n");

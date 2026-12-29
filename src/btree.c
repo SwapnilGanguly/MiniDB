@@ -2373,3 +2373,578 @@ int btree_context_range_search(
     /* Too many leaf hops may indicate a sibling-pointer cycle. */
     return -1;
 }
+
+/* ============================================================
+ * DELETION
+ *
+ * Deletion descends recursively to the leaf and removes the key there.
+ * On the way back up, each internal node repairs the child it descended
+ * into if that child has dropped below its minimum size: it first tries
+ * to borrow one entry from a sibling and otherwise merges two siblings.
+ *
+ * Separator keys only guide searches, so a separator may remain in an
+ * internal node after the matching leaf entry has been deleted.
+ * ============================================================ */
+
+/*
+ * Remove separator `key_index` and the child to its right.
+ */
+static void btree_internal_node_remove(
+    BTreeInternalNode *node,
+    uint16_t key_index
+) {
+    uint16_t count = node->header.num_keys;
+
+    for (uint16_t i = key_index; i + 1 < count; i++) {
+        node->keys[i] = node->keys[i + 1];
+        node->children[i + 1] = node->children[i + 2];
+    }
+
+    node->header.num_keys--;
+}
+
+/*
+ * Repair two neighbouring leaves, one of which is too small.
+ * `left_index` is the position of the left leaf in the parent.
+ */
+static int btree_context_fix_leaves(
+    BTree *tree,
+    BTreeInternalNode *parent,
+    uint16_t left_index
+) {
+    Pager *pager = &tree->db->pager;
+    uint32_t left_id = parent->children[left_index];
+    uint32_t right_id = parent->children[left_index + 1];
+
+    BTreeLeafNode left;
+    BTreeLeafNode right;
+
+    if (btree_read_leaf_node(pager, left_id, &left) != 0 ||
+        btree_read_leaf_node(pager, right_id, &right) != 0) {
+        return -1;
+    }
+
+    uint16_t left_count = left.header.num_keys;
+    uint16_t right_count = right.header.num_keys;
+
+    /* Merge the right leaf into the left one when both fit. */
+    if (left_count + right_count <= BTREE_MAX_LEAF_KEYS) {
+        for (uint16_t i = 0; i < right_count; i++) {
+            left.keys[left_count + i] = right.keys[i];
+            left.locations[left_count + i] = right.locations[i];
+        }
+
+        left.header.num_keys = (uint16_t)(left_count + right_count);
+        left.next_leaf_page_id = right.next_leaf_page_id;
+
+        if (btree_write_leaf_node(pager, left_id, &left) != 0 ||
+            pager_free_page(pager, right_id) != 0) {
+            return -1;
+        }
+
+        btree_internal_node_remove(parent, left_index);
+
+        return 0;
+    }
+
+    /* Otherwise the larger leaf can spare one entry. */
+    if (left_count < right_count) {
+        left.keys[left_count] = right.keys[0];
+        left.locations[left_count] = right.locations[0];
+        left.header.num_keys++;
+
+        for (uint16_t i = 0; i + 1 < right_count; i++) {
+            right.keys[i] = right.keys[i + 1];
+            right.locations[i] = right.locations[i + 1];
+        }
+
+        right.header.num_keys--;
+    } else {
+        for (uint16_t i = right_count; i > 0; i--) {
+            right.keys[i] = right.keys[i - 1];
+            right.locations[i] = right.locations[i - 1];
+        }
+
+        right.keys[0] = left.keys[left_count - 1];
+        right.locations[0] = left.locations[left_count - 1];
+        right.header.num_keys++;
+        left.header.num_keys--;
+    }
+
+    parent->keys[left_index] = right.keys[0];
+
+    if (btree_write_leaf_node(pager, left_id, &left) != 0 ||
+        btree_write_leaf_node(pager, right_id, &right) != 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/*
+ * Repair two neighbouring internal nodes, one of which is too small.
+ * Entries rotate through the separator stored in the parent.
+ */
+static int btree_context_fix_internals(
+    BTree *tree,
+    BTreeInternalNode *parent,
+    uint16_t left_index
+) {
+    Pager *pager = &tree->db->pager;
+    uint32_t left_id = parent->children[left_index];
+    uint32_t right_id = parent->children[left_index + 1];
+
+    BTreeInternalNode left;
+    BTreeInternalNode right;
+
+    if (btree_read_internal_node(pager, left_id, &left) != 0 ||
+        btree_read_internal_node(pager, right_id, &right) != 0) {
+        return -1;
+    }
+
+    uint16_t left_count = left.header.num_keys;
+    uint16_t right_count = right.header.num_keys;
+
+    /* Merge: the parent's separator moves down between the two halves. */
+    if (left_count + right_count + 1 <= BTREE_MAX_INTERNAL_KEYS) {
+        left.keys[left_count] = parent->keys[left_index];
+
+        for (uint16_t i = 0; i < right_count; i++) {
+            left.keys[left_count + 1 + i] = right.keys[i];
+        }
+
+        for (uint16_t i = 0; i <= right_count; i++) {
+            left.children[left_count + 1 + i] = right.children[i];
+
+            if (btree_context_update_child_parent(
+                    tree, right.children[i], left_id) != 0) {
+                return -1;
+            }
+        }
+
+        left.header.num_keys = (uint16_t)(left_count + right_count + 1);
+
+        if (btree_write_internal_node(pager, left_id, &left) != 0 ||
+            pager_free_page(pager, right_id) != 0) {
+            return -1;
+        }
+
+        btree_internal_node_remove(parent, left_index);
+
+        return 0;
+    }
+
+    uint32_t moved_child;
+    uint32_t new_parent_id;
+
+    if (left_count < right_count) {
+        moved_child = right.children[0];
+        new_parent_id = left_id;
+
+        left.keys[left_count] = parent->keys[left_index];
+        left.children[left_count + 1] = moved_child;
+        left.header.num_keys++;
+
+        parent->keys[left_index] = right.keys[0];
+
+        for (uint16_t i = 0; i + 1 < right_count; i++) {
+            right.keys[i] = right.keys[i + 1];
+        }
+
+        for (uint16_t i = 0; i < right_count; i++) {
+            right.children[i] = right.children[i + 1];
+        }
+
+        right.header.num_keys--;
+    } else {
+        moved_child = left.children[left_count];
+        new_parent_id = right_id;
+
+        for (uint16_t i = right_count; i > 0; i--) {
+            right.keys[i] = right.keys[i - 1];
+        }
+
+        for (uint16_t i = (uint16_t)(right_count + 1); i > 0; i--) {
+            right.children[i] = right.children[i - 1];
+        }
+
+        right.keys[0] = parent->keys[left_index];
+        right.children[0] = moved_child;
+        right.header.num_keys++;
+
+        parent->keys[left_index] = left.keys[left_count - 1];
+        left.header.num_keys--;
+    }
+
+    if (btree_context_update_child_parent(
+            tree, moved_child, new_parent_id) != 0 ||
+        btree_write_internal_node(pager, left_id, &left) != 0 ||
+        btree_write_internal_node(pager, right_id, &right) != 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/* Deeper than any tree that 32-bit keys can produce. */
+#define BTREE_MAX_DEPTH 16
+
+/*
+ * Delete a key from the subtree rooted at `page_id`.
+ *
+ * `underflow` is set when the node ends up below its minimum size, in
+ * which case the caller has to repair it.
+ */
+static int btree_context_delete_from(
+    BTree *tree,
+    uint32_t page_id,
+    uint32_t key,
+    int depth,
+    int *underflow
+) {
+    Pager *pager = &tree->db->pager;
+    uint8_t buffer[MINIDB_PAGE_SIZE];
+
+    *underflow = 0;
+
+    if (depth > BTREE_MAX_DEPTH ||
+        page_id == BTREE_INVALID_PAGE_ID ||
+        pager_read_page(pager, page_id, buffer) != 0) {
+        return -1;
+    }
+
+    if (buffer[BTREE_NODE_TYPE_OFFSET] == BTREE_LEAF_NODE) {
+        BTreeLeafNode leaf;
+
+        if (btree_leaf_node_deserialize(buffer, &leaf) != 0) {
+            return -1;
+        }
+
+        uint16_t count = leaf.header.num_keys;
+        uint16_t position = 0;
+
+        while (position < count && leaf.keys[position] < key) {
+            position++;
+        }
+
+        if (position == count || leaf.keys[position] != key) {
+            return 0;
+        }
+
+        for (uint16_t i = position; i + 1 < count; i++) {
+            leaf.keys[i] = leaf.keys[i + 1];
+            leaf.locations[i] = leaf.locations[i + 1];
+        }
+
+        leaf.header.num_keys--;
+        *underflow = leaf.header.num_keys < BTREE_MIN_LEAF_KEYS;
+
+        return btree_write_leaf_node(pager, page_id, &leaf) == 0 ? 1 : -1;
+    }
+
+    BTreeInternalNode node;
+
+    if (btree_internal_node_deserialize(buffer, &node) != 0) {
+        return -1;
+    }
+
+    uint16_t child_index = 0;
+
+    while (child_index < node.header.num_keys &&
+           key >= node.keys[child_index]) {
+        child_index++;
+    }
+
+    int child_underflow;
+    int result = btree_context_delete_from(
+        tree,
+        node.children[child_index],
+        key,
+        depth + 1,
+        &child_underflow
+    );
+
+    if (result != 1 || !child_underflow) {
+        return result;
+    }
+
+    if (node.header.num_keys == 0) {
+        return -1;
+    }
+
+    /* Pair the child with its left sibling, or with the right one
+       when it is the first child. */
+    uint16_t left_index =
+        child_index > 0 ? (uint16_t)(child_index - 1) : 0;
+
+    uint8_t child_buffer[MINIDB_PAGE_SIZE];
+
+    if (pager_read_page(
+            pager, node.children[child_index], child_buffer) != 0) {
+        return -1;
+    }
+
+    int fixed =
+        child_buffer[BTREE_NODE_TYPE_OFFSET] == BTREE_LEAF_NODE
+            ? btree_context_fix_leaves(tree, &node, left_index)
+            : btree_context_fix_internals(tree, &node, left_index);
+
+    if (fixed != 0 ||
+        btree_write_internal_node(pager, page_id, &node) != 0) {
+        return -1;
+    }
+
+    *underflow = node.header.num_keys < BTREE_MIN_INTERNAL_KEYS;
+
+    return 1;
+}
+
+int btree_context_delete(BTree *tree, uint32_t key) {
+    if (tree == NULL || tree->db == NULL ||
+        tree->db->pager.file == NULL ||
+        tree->root_page_id == BTREE_INVALID_PAGE_ID) {
+        return -1;
+    }
+
+    Pager *pager = &tree->db->pager;
+    int underflow;
+
+    int result = btree_context_delete_from(
+        tree, tree->root_page_id, key, 0, &underflow
+    );
+
+    if (result != 1 || !underflow) {
+        return result;
+    }
+
+    /*
+     * The root has no minimum size. However, once a merge has left an
+     * internal root with a single child, that child becomes the root.
+     */
+    uint8_t buffer[MINIDB_PAGE_SIZE];
+
+    if (pager_read_page(pager, tree->root_page_id, buffer) != 0) {
+        return -1;
+    }
+
+    if (buffer[BTREE_NODE_TYPE_OFFSET] == BTREE_LEAF_NODE) {
+        return 1;
+    }
+
+    BTreeInternalNode root;
+
+    if (btree_internal_node_deserialize(buffer, &root) != 0) {
+        return -1;
+    }
+
+    if (root.header.num_keys > 0) {
+        return 1;
+    }
+
+    uint32_t old_root_id = tree->root_page_id;
+
+    if (btree_context_update_child_parent(
+            tree, root.children[0], BTREE_INVALID_PAGE_ID) != 0) {
+        return -1;
+    }
+
+    tree->root_page_id = root.children[0];
+
+    return pager_free_page(pager, old_root_id) == 0 ? 1 : -1;
+}
+
+/*
+ * Descend to the leaf that would contain `key`.
+ */
+static int btree_context_find_leaf(
+    BTree *tree,
+    uint32_t key,
+    uint32_t *leaf_page_id,
+    BTreeLeafNode *leaf
+) {
+    if (tree == NULL || tree->db == NULL ||
+        tree->db->pager.file == NULL) {
+        return -1;
+    }
+
+    uint32_t page_id = tree->root_page_id;
+
+    for (int depth = 0; depth <= BTREE_MAX_DEPTH; depth++) {
+        uint8_t buffer[MINIDB_PAGE_SIZE];
+
+        if (page_id == BTREE_INVALID_PAGE_ID ||
+            pager_read_page(&tree->db->pager, page_id, buffer) != 0) {
+            return -1;
+        }
+
+        if (buffer[BTREE_NODE_TYPE_OFFSET] == BTREE_LEAF_NODE) {
+            *leaf_page_id = page_id;
+            return btree_leaf_node_deserialize(buffer, leaf);
+        }
+
+        BTreeInternalNode node;
+
+        if (btree_internal_node_deserialize(buffer, &node) != 0 ||
+            btree_internal_node_search(&node, key, &page_id) != 1) {
+            return -1;
+        }
+    }
+
+    return -1;
+}
+
+int btree_context_update_location(
+    BTree *tree,
+    uint32_t key,
+    RecordLocation location
+) {
+    uint32_t page_id;
+    BTreeLeafNode leaf;
+
+    if (btree_context_find_leaf(tree, key, &page_id, &leaf) != 0) {
+        return -1;
+    }
+
+    for (uint16_t i = 0; i < leaf.header.num_keys; i++) {
+        if (leaf.keys[i] == key) {
+            leaf.locations[i] = location;
+
+            return btree_write_leaf_node(
+                &tree->db->pager, page_id, &leaf
+            ) == 0 ? 1 : -1;
+        }
+    }
+
+    return 0;
+}
+
+int btree_context_max_key(BTree *tree, uint32_t *key) {
+    uint32_t page_id;
+    BTreeLeafNode leaf;
+
+    if (key == NULL ||
+        btree_context_find_leaf(
+            tree, UINT32_MAX, &page_id, &leaf) != 0) {
+        return -1;
+    }
+
+    /* Only the root can be an empty leaf. */
+    if (leaf.header.num_keys == 0) {
+        return 1;
+    }
+
+    *key = leaf.keys[leaf.header.num_keys - 1];
+
+    return 0;
+}
+
+/* State shared by the recursive validation. */
+typedef struct {
+    BTree *tree;
+    int leaf_depth;              /* -1 until the first leaf is seen */
+    uint32_t expected_next_leaf; /* Next-link of the previous leaf */
+} BTreeValidation;
+
+/*
+ * Keys in the subtree must lie in [low, high). The bounds are 64-bit so
+ * that `high` can be one past the largest 32-bit key.
+ */
+static int btree_validate_subtree(
+    BTreeValidation *state,
+    uint32_t page_id,
+    uint32_t parent_page_id,
+    uint64_t low,
+    uint64_t high,
+    int depth
+) {
+    Pager *pager = &state->tree->db->pager;
+    uint8_t buffer[MINIDB_PAGE_SIZE];
+
+    if (depth > BTREE_MAX_DEPTH ||
+        page_id == BTREE_INVALID_PAGE_ID ||
+        pager_read_page(pager, page_id, buffer) != 0) {
+        return -1;
+    }
+
+    int is_root = page_id == state->tree->root_page_id;
+
+    if (buffer[BTREE_NODE_TYPE_OFFSET] == BTREE_LEAF_NODE) {
+        BTreeLeafNode leaf;
+
+        if (btree_leaf_node_deserialize(buffer, &leaf) != 0 ||
+            leaf.header.parent_page_id != parent_page_id ||
+            (!is_root &&
+             leaf.header.num_keys < BTREE_MIN_LEAF_KEYS)) {
+            return -1;
+        }
+
+        for (uint16_t i = 0; i < leaf.header.num_keys; i++) {
+            if (leaf.keys[i] < low || leaf.keys[i] >= high ||
+                (i > 0 && leaf.keys[i] <= leaf.keys[i - 1])) {
+                return -1;
+            }
+        }
+
+        if (state->leaf_depth == -1) {
+            state->leaf_depth = depth;
+        } else if (state->leaf_depth != depth ||
+                   state->expected_next_leaf != page_id) {
+            return -1;
+        }
+
+        state->expected_next_leaf = leaf.next_leaf_page_id;
+
+        return 0;
+    }
+
+    BTreeInternalNode node;
+
+    if (btree_internal_node_deserialize(buffer, &node) != 0 ||
+        node.header.parent_page_id != parent_page_id ||
+        node.header.num_keys <
+            (is_root ? 1 : BTREE_MIN_INTERNAL_KEYS)) {
+        return -1;
+    }
+
+    for (uint16_t i = 0; i <= node.header.num_keys; i++) {
+        uint64_t child_low = i == 0 ? low : node.keys[i - 1];
+        uint64_t child_high =
+            i == node.header.num_keys ? high : node.keys[i];
+
+        if (child_low >= child_high ||
+            child_low < low || child_high > high ||
+            btree_validate_subtree(
+                state, node.children[i], page_id,
+                child_low, child_high, depth + 1) != 0) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+int btree_context_validate(BTree *tree) {
+    if (tree == NULL || tree->db == NULL ||
+        tree->db->pager.file == NULL) {
+        return -1;
+    }
+
+    BTreeValidation state = {
+        .tree = tree,
+        .leaf_depth = -1,
+        .expected_next_leaf = BTREE_INVALID_PAGE_ID
+    };
+
+    if (btree_validate_subtree(
+            &state,
+            tree->root_page_id,
+            BTREE_INVALID_PAGE_ID,
+            0,
+            (uint64_t)UINT32_MAX + 1,
+            0) != 0) {
+        return -1;
+    }
+
+    /* The last leaf must terminate the chain. */
+    return state.expected_next_leaf == BTREE_INVALID_PAGE_ID ? 0 : -1;
+}

@@ -23,6 +23,13 @@
 #define BTREE_MAX_INTERNAL_KEYS 510
 #define BTREE_MAX_LEAF_KEYS 408
 
+/*
+ * Minimum number of keys in a node other than the root. Splitting a full
+ * internal node leaves 254 keys on the right, so that is its lower bound.
+ */
+#define BTREE_MIN_INTERNAL_KEYS 254
+#define BTREE_MIN_LEAF_KEYS 204
+
 /* Node header offsets */
 #define BTREE_NODE_TYPE_OFFSET 0
 #define BTREE_NUM_KEYS_OFFSET 1
@@ -254,7 +261,7 @@ int btree_range_search(
 /* ============================================================
  * CONTEXT-BASED B+ TREE OPERATIONS
  *
- * These will be implemented for multi-table support.
+ * Used for multi-table support.
  * Each BTree maintains an independent root page ID.
  * ============================================================ */
 
@@ -285,29 +292,40 @@ int btree_context_range_search(
     size_t *result_count
 );
 
-/* Context-based B+ Tree operations */
-int btree_context_initialize(BTree *tree, Database *db);
+/*
+ * Delete a key, rebalancing the tree so that every node except the root
+ * stays at least half full. Emptied pages go to the pager's free list.
+ *
+ * tree->root_page_id can change; the caller must persist it.
+ *
+ * Return values:
+ *  1  -> Key deleted
+ *  0  -> Key not found
+ * -1  -> Error
+ */
+int btree_context_delete(BTree *tree, uint32_t key);
 
-int btree_context_search(
-    BTree *tree,
-    uint32_t key,
-    RecordLocation *location
-);
-
-int btree_context_insert(
+/*
+ * Point an existing key at a different record location.
+ * Returns 1 on success, 0 if the key does not exist, -1 on error.
+ */
+int btree_context_update_location(
     BTree *tree,
     uint32_t key,
     RecordLocation location
 );
 
-int btree_context_range_search(
-    BTree *tree,
-    uint32_t start_key,
-    uint32_t end_key,
-    uint32_t *keys,
-    RecordLocation *locations,
-    size_t capacity,
-    size_t *result_count
-);
+/*
+ * Find the largest key in the tree.
+ * Returns 0 on success, 1 if the tree is empty, -1 on error.
+ */
+int btree_context_max_key(BTree *tree, uint32_t *key);
+
+/*
+ * Check the structure of the whole tree: key order, separator bounds,
+ * minimum occupancy, parent IDs, uniform leaf depth and leaf links.
+ * Returns 0 if the tree is valid, -1 otherwise.
+ */
+int btree_context_validate(BTree *tree);
 
 #endif /* BTREE_H */

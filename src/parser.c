@@ -192,6 +192,71 @@ static int parse_value(Parser *parser, SQLValue *value) {
 
 
 /*
+ * Parse an optional WHERE clause.
+ *
+ * Examples:
+ *
+ * WHERE id = 10
+ * WHERE age >= 18 AND age < 30 OR name = 'Swapnil'
+ */
+static int parse_where(Parser *parser, WhereClause *where) {
+
+    if (!check(parser, TOKEN_WHERE)) {
+        return 0;
+    }
+
+    advance(parser); /* WHERE */
+
+    while (1) {
+
+        if (where->condition_count >= SQL_MAX_CONDITIONS) {
+            return parser_error(parser, "Too many WHERE conditions");
+        }
+
+        WhereCondition *condition =
+            &where->conditions[where->condition_count];
+
+        if (parse_identifier(
+                parser,
+                condition->column,
+                sizeof(condition->column)
+            ) != 0) {
+            return -1;
+        }
+
+        if (!check(parser, TOKEN_EQUAL) &&
+            !check(parser, TOKEN_NOT_EQUAL) &&
+            !check(parser, TOKEN_LESS) &&
+            !check(parser, TOKEN_GREATER) &&
+            !check(parser, TOKEN_LESS_EQUAL) &&
+            !check(parser, TOKEN_GREATER_EQUAL)) {
+
+            return parser_error(parser, "Expected comparison operator");
+        }
+
+        condition->operator = current_token(parser)->type;
+
+        advance(parser);
+
+        if (parse_value(parser, &condition->value) != 0) {
+            return -1;
+        }
+
+        where->condition_count++;
+
+        if (!check(parser, TOKEN_AND) && !check(parser, TOKEN_OR)) {
+            return 0;
+        }
+
+        where->connectors[where->condition_count - 1] =
+            current_token(parser)->type;
+
+        advance(parser);
+    }
+}
+
+
+/*
  * Parse CREATE TABLE.
  *
  * Example:
@@ -299,6 +364,13 @@ static int parse_create_table(
 
             advance(parser);
 
+            if (check(parser, TOKEN_RPAREN)) {
+                return parser_error(
+                    parser,
+                    "Expected column definition after ','"
+                );
+            }
+
             continue;
         }
 
@@ -390,6 +462,10 @@ static int parse_insert(
         if (check(parser, TOKEN_COMMA)) {
 
             advance(parser);
+
+            if (check(parser, TOKEN_RPAREN)) {
+                return parser_error(parser, "Expected value after ','");
+            }
 
             continue;
         }
@@ -489,50 +565,123 @@ static int parse_select(
         return -1;
     }
 
-    /* Optional WHERE condition. */
-    if (check(parser, TOKEN_WHERE)) {
+    return parse_where(parser, &select->where);
+}
 
-        advance(parser);
 
-        select->has_where = 1;
+/*
+ * Parse UPDATE.
+ *
+ * Example:
+ *
+ * UPDATE users SET age = 25, name = 'Amit' WHERE id = 1;
+ */
+static int parse_update(
+    Parser *parser,
+    SQLStatement *statement
+) {
+
+    statement->type = STATEMENT_UPDATE;
+
+    UpdateStatement *update =
+        &statement->data.update;
+
+    advance(parser); /* UPDATE */
+
+    if (parse_identifier(
+            parser,
+            update->table_name,
+            sizeof(update->table_name)
+        ) != 0) {
+        return -1;
+    }
+
+    if (expect(
+            parser,
+            TOKEN_SET,
+            "Expected SET after table name"
+        ) != 0) {
+        return -1;
+    }
+
+    while (1) {
+
+        if (update->assignment_count >= SQL_MAX_COLUMNS) {
+            return parser_error(parser, "Too many assignments");
+        }
+
+        Assignment *assignment =
+            &update->assignments[update->assignment_count];
 
         if (parse_identifier(
                 parser,
-                select->condition.column,
-                sizeof(select->condition.column)
+                assignment->column,
+                sizeof(assignment->column)
             ) != 0) {
             return -1;
         }
 
-        TokenType operator_type = TOKEN_INVALID;
-
-        if (check(parser, TOKEN_EQUAL) ||
-            check(parser, TOKEN_NOT_EQUAL) ||
-            check(parser, TOKEN_LESS) ||
-            check(parser, TOKEN_GREATER) ||
-            check(parser, TOKEN_LESS_EQUAL) ||
-            check(parser, TOKEN_GREATER_EQUAL)) {
-
-            operator_type = current_token(parser)->type;
-
-            advance(parser);
-
-        } else {
-
-            return parser_error(parser, "Expected comparison operator");
-        }
-
-        select->condition.operator = operator_type;
-
-        if (parse_value(
+        if (expect(
                 parser,
-                &select->condition.value
+                TOKEN_EQUAL,
+                "Expected '=' after column name"
             ) != 0) {
             return -1;
         }
+
+        if (parse_value(parser, &assignment->value) != 0) {
+            return -1;
+        }
+
+        update->assignment_count++;
+
+        if (!check(parser, TOKEN_COMMA)) {
+            break;
+        }
+
+        advance(parser);
     }
 
-    return 0;
+    return parse_where(parser, &update->where);
+}
+
+
+/*
+ * Parse DELETE.
+ *
+ * Example:
+ *
+ * DELETE FROM users WHERE id = 1;
+ */
+static int parse_delete(
+    Parser *parser,
+    SQLStatement *statement
+) {
+
+    statement->type = STATEMENT_DELETE;
+
+    DeleteStatement *delete_from =
+        &statement->data.delete_from;
+
+    advance(parser); /* DELETE */
+
+    if (expect(
+            parser,
+            TOKEN_FROM,
+            "Expected FROM after DELETE"
+        ) != 0) {
+        return -1;
+    }
+
+    if (parse_identifier(
+            parser,
+            delete_from->table_name,
+            sizeof(delete_from->table_name)
+        ) != 0) {
+        return -1;
+    }
+
+    return parse_where(parser, &delete_from->where);
 }
 
 
@@ -580,6 +729,14 @@ int parse_tokens(
     } else if (check(&parser, TOKEN_SELECT)) {
 
         result = parse_select(&parser, statement);
+
+    } else if (check(&parser, TOKEN_UPDATE)) {
+
+        result = parse_update(&parser, statement);
+
+    } else if (check(&parser, TOKEN_DELETE)) {
+
+        result = parse_delete(&parser, statement);
 
     } else {
 

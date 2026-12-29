@@ -3,6 +3,29 @@
 
 #include <stdint.h>
 #include <limits.h>
+#include <string.h>
+
+/*
+ * Free pages form a linked list: the magic marks the page as free and
+ * the following four bytes hold the next free page ID (0 = end).
+ */
+#define FREE_PAGE_MAGIC "FREEPAGE"
+#define FREE_PAGE_MAGIC_SIZE 8
+#define FREE_PAGE_NEXT_OFFSET 8
+
+static void write_uint32(unsigned char *buffer, uint32_t value) {
+    buffer[0] = (unsigned char)value;
+    buffer[1] = (unsigned char)(value >> 8);
+    buffer[2] = (unsigned char)(value >> 16);
+    buffer[3] = (unsigned char)(value >> 24);
+}
+
+static uint32_t read_uint32(const unsigned char *buffer) {
+    return (uint32_t)buffer[0]
+         | ((uint32_t)buffer[1] << 8)
+         | ((uint32_t)buffer[2] << 16)
+         | ((uint32_t)buffer[3] << 24);
+}
 
 /*
  * Reads a specific page from the database file.
@@ -105,12 +128,92 @@ int pager_write_page(Pager *pager,
 }
 
 /*
- * Allocates a new page in the database file.
+ * Stores the head of the free list in the database header.
+ */
+static int set_free_list_head(Pager *pager, uint32_t page_id) {
+    unsigned char header[MINIDB_PAGE_SIZE];
+
+    if (pager_read_page(pager, 0, header) != 0) {
+        return -1;
+    }
+
+    write_uint32(header + HEADER_FREE_LIST_PAGE_ID_OFFSET, page_id);
+
+    if (pager_write_page(pager, 0, header) != 0) {
+        return -1;
+    }
+
+    pager->free_list_page_id = page_id;
+
+    return 0;
+}
+
+/*
+ * Returns a page to the free list.
+ */
+int pager_free_page(Pager *pager, uint32_t page_id) {
+    if (pager == NULL || pager->file == NULL ||
+        page_id == 0 || page_id >= pager->page_count) {
+        return -1;
+    }
+
+    unsigned char page[MINIDB_PAGE_SIZE] = {0};
+
+    memcpy(page, FREE_PAGE_MAGIC, FREE_PAGE_MAGIC_SIZE);
+    write_uint32(page + FREE_PAGE_NEXT_OFFSET, pager->free_list_page_id);
+
+    if (pager_write_page(pager, page_id, page) != 0) {
+        return -1;
+    }
+
+    return set_free_list_head(pager, page_id);
+}
+
+/*
+ * Takes the first page off the free list and clears it.
+ */
+static int reuse_free_page(Pager *pager, uint32_t *page_id) {
+    uint32_t reused_page_id = pager->free_list_page_id;
+    unsigned char page[MINIDB_PAGE_SIZE];
+
+    if (pager_read_page(pager, reused_page_id, page) != 0) {
+        return -1;
+    }
+
+    uint32_t next_page_id = read_uint32(page + FREE_PAGE_NEXT_OFFSET);
+
+    if (memcmp(page, FREE_PAGE_MAGIC, FREE_PAGE_MAGIC_SIZE) != 0 ||
+        next_page_id >= pager->page_count) {
+        fprintf(stderr, "Free page list is corrupt.\n");
+        return -1;
+    }
+
+    if (set_free_list_head(pager, next_page_id) != 0) {
+        return -1;
+    }
+
+    memset(page, 0, sizeof(page));
+
+    if (pager_write_page(pager, reused_page_id, page) != 0) {
+        return -1;
+    }
+
+    *page_id = reused_page_id;
+
+    return 0;
+}
+
+/*
+ * Allocates a page, reusing a free page when one is available.
  */
 int pager_allocate_page(Pager *pager, uint32_t *page_id) {
 
     if (pager == NULL || pager->file == NULL || page_id == NULL) {
         return -1;
+    }
+
+    if (pager->free_list_page_id != 0) {
+        return reuse_free_page(pager, page_id);
     }
 
     /*
@@ -170,10 +273,7 @@ int pager_allocate_page(Pager *pager, uint32_t *page_id) {
 
     unsigned char count_buffer[4];
 
-    count_buffer[0] = (unsigned char)updated_page_count;
-    count_buffer[1] = (unsigned char)(updated_page_count >> 8);
-    count_buffer[2] = (unsigned char)(updated_page_count >> 16);
-    count_buffer[3] = (unsigned char)(updated_page_count >> 24);
+    write_uint32(count_buffer, updated_page_count);
 
     if (fseek(pager->file, HEADER_PAGE_COUNT_OFFSET, SEEK_SET) != 0) {
         perror("Failed to update database header");
@@ -196,8 +296,6 @@ int pager_allocate_page(Pager *pager, uint32_t *page_id) {
     pager->page_count = updated_page_count;
 
     *page_id = new_page_id;
-
-    printf("Page %u allocated successfully.\n", new_page_id);
 
     return 0;
 }

@@ -1,0 +1,2708 @@
+MiniDB — Complete Project Blueprint and Technical Documentation
+This document is intended to serve as the central reference for the MiniDB project. It covers the project's vision, technical architecture, implementation targets, completed work, source-code responsibilities, remaining development tasks, testing strategy, and final deliverables.
+
+Project repository: https://github.com/SwapnilGanguly/MiniDB
+Implementation language: C
+Build system: Make
+Compiler: GCC
+Standard: C11
+Database page size: 4096 bytes
+Development environment: Ubuntu Linux
+Project duration: Five planned development days, with the milestones organized by subsystem rather than an inflexible calendar.
+Documentation note: The implementation status below is based on the development logs and code excerpts available through December 23, 2026. I have not independently inspected the current GitHub repository or every source file. Where an implementation detail has not been confirmed, it is identified as a target or an item requiring verification rather than presented as completed.
+
+Part I — Project Overview
+1. What is MiniDB?
+MiniDB is an educational relational database management system (RDBMS) developed from scratch in C.
+
+The objective is to understand how a database works internally by implementing its core components instead of depending on an existing database engine.
+
+When we use databases such as MySQL, PostgreSQL, or SQLite, we interact with them through SQL statements:
+CREATE TABLE students (
+    id INT,
+    name TEXT,
+    age INT
+);
+
+INSERT INTO students VALUES (1, 'Swapnil', 24);
+
+SELECT * FROM students;
+
+The database processes these queries, determines how data should be stored, accesses the relevant records, and returns the results.
+
+MiniDB aims to implement this process internally.
+
+Rather than using an existing database library to handle storage and query execution, we are building the underlying mechanisms ourselves.
+
+The project follows a layered architecture:
+1. Storage Engine: Handles database files, pages, and persistent storage.
+2. Indexing Engine: Uses B+ Trees to organize and retrieve records efficiently.
+3. SQL Engine: Converts SQL statements into executable operations.
+4. Execution Engine: Performs operations such as CREATE, INSERT, SELECT, UPDATE, and DELETE.
+5. Buffer Pool: Manages database pages in memory.
+6. Transaction Manager: Coordinates operations and provides transaction guarantees.
+7. Recovery System: Uses a Write-Ahead Log (WAL) to support crash recovery.
+The final objective is to connect these components into a functional, persistent, command-line relational database.
+2. Why build a database from scratch?
+This project is designed to develop practical understanding of several important computer science concepts.
+Area	Concepts explored
+Operating Systems	File handling, memory management, buffering, disk I/O
+Data Structures	B+ Trees, linked structures, arrays, hash-based structures
+Database Systems	Pages, records, indexes, catalogs, SQL execution
+Algorithms	Searching, insertion, deletion, node splitting
+Computer Architecture	Memory layout, serialization, binary representation
+Systems Programming	Pointers, structures, memory allocation, error handling
+Concurrency	Locking, isolation, concurrent access
+Reliability	Logging, atomicity, crash recovery
+Software Engineering	Modular architecture, testing, Git branches, build systems
+The project also helps demonstrate the difference between writing an application that uses a database and actually implementing the database engine itself.
+3. Primary project objectives
+The project has the following major objectives.
+Objective 1: Persistent storage
+The database must store information on disk rather than relying entirely on RAM.
+
+It should be possible to:
+- Create a database file.
+- Open an existing database.
+- Allocate database pages.
+- Read and write pages.
+- Close the database.
+- Reopen the database without losing previously stored information.
+Objective 2: Efficient indexing
+The database should use a B+ Tree for indexing.
+
+The B+ Tree should support:
+- Insertion of keys.
+- Searching for keys.
+- Deletion of keys.
+- Splitting full nodes.
+- Maintaining a balanced tree.
+- Storing record locations.
+- Supporting multiple independent tables.
+Objective 3: SQL support
+The database should accept SQL statements.
+
+The initial supported SQL subset is intended to include:
+CREATE TABLE
+INSERT INTO
+SELECT
+UPDATE
+DELETE
+
+The SQL engine should tokenize queries, parse them, validate them, and execute them against the storage engine.
+Objective 4: Multiple-table support
+The database should support multiple tables within the same database file.
+
+Each table should have:
+- Its own name.
+- Its own schema.
+- Its own indexing structure.
+- Independently stored records.
+A catalog should maintain metadata about the tables.
+Objective 5: Memory-efficient execution
+The database should avoid loading the entire database into memory.
+
+Instead, it should use a buffer pool to cache frequently accessed pages.
+Objective 6: Transaction management
+The database should eventually support transactions.
+
+The intended SQL transaction interface is:
+BEGIN;
+
+INSERT INTO students VALUES (1, 'Swapnil', 24);
+
+UPDATE students SET age = 25 WHERE id = 1;
+
+COMMIT;
+
+The database should also support rollback.
+Objective 7: Crash recovery
+The database should be able to recover from an unexpected shutdown.
+
+The intended solution is a Write-Ahead Log.
+4. Final expected capabilities
+At the end of the project, MiniDB should be capable of the following:
+Feature	Expected capability
+Database creation	Create a new database file
+Database opening	Open an existing database
+Persistent storage	Preserve records after restarting
+Page management	Allocate, read, and write pages
+Slotted pages	Store variable-length records
+Record deletion	Delete records and reuse available slots
+B+ Tree indexing	Search, insert, and delete indexed entries
+Multiple tables	Maintain independent table structures
+Catalog	Store table names and metadata
+SQL tokenizer	Convert SQL into tokens
+SQL parser	Convert tokens into structured statements
+SQL execution	Execute supported SQL statements
+SELECT	Retrieve matching records
+UPDATE	Modify existing records
+DELETE	Remove matching records
+Buffer pool	Cache database pages
+Transactions	Begin, commit, and roll back operations
+Concurrency	Coordinate simultaneous access
+WAL	Record changes before applying them to database pages
+Recovery	Restore a consistent database after a crash
+Testing	Verify individual components and end-to-end operations
+These are the final targets, not a claim that all of them have already been implemented.
+Part II — Overall Architecture
+5. High-level architecture
+The intended architecture of MiniDB is:
+                  USER
+                    |
+                    v
+             SQL COMMAND LINE
+                    |
+                    v
+             +--------------+
+             |  SQL ENGINE  |
+             +--------------+
+                    |
+           +--------+--------+
+           |                 |
+           v                 v
+       TOKENIZER          PARSER
+           |                 |
+           +--------+--------+
+                    |
+                    v
+             +--------------+
+             | EXECUTION    |
+             | ENGINE       |
+             +--------------+
+                    |
+           +--------+--------+
+           |                 |
+           v                 v
+      CATALOG MANAGER     QUERY
+                          OPERATIONS
+                              |
+                              v
+                     +----------------+
+                     | INDEXING ENGINE|
+                     |    B+ TREE      |
+                     +----------------+
+                              |
+                              v
+                     +----------------+
+                     |  STORAGE ENGINE|
+                     +----------------+
+                              |
+                  +-----------+-----------+
+                  |                       |
+                  v                       v
+             PAGE MANAGER            BUFFER POOL
+                  |                       |
+                  +-----------+-----------+
+                              |
+                              v
+                     DATABASE FILE
+                              |
+                              v
+                      DISK STORAGE
+
+Additional components will integrate with the storage and execution layers:
+          TRANSACTION MANAGER
+                   |
+                   v
+           CONCURRENCY CONTROL
+
+             WRITE-AHEAD LOG
+                   |
+                   v
+             CRASH RECOVERY
+
+6. Architecture explained layer by layer
+6.1 SQL interface
+The SQL interface is the entry point for user interaction.
+
+Example:
+minidb> CREATE TABLE students (id INT, name TEXT);
+
+minidb> INSERT INTO students VALUES (1, 'Swapnil');
+
+minidb> SELECT * FROM students;
+
+minidb> EXIT;
+
+Its responsibilities are:
+- Read user input.
+- Detect the end of a SQL statement.
+- Pass statements to the tokenizer.
+- Display query results.
+- Display errors.
+- Maintain the command-line session.
+A possible implementation is src/main.c.
+6.2 Tokenizer
+The tokenizer converts a SQL query into a sequence of tokens.
+
+For example:
+INSERT INTO users VALUES (1, 'Swapnil', 24);
+
+The tokenizer identifies components such as:
+INSERT
+INTO
+users
+VALUES
+(
+1
+,
+'Swapnil'
+,
+24
+)
+;
+
+These tokens are represented using the token structures defined in include/tokenizer.h.
+
+The tokenizer should not decide what a query means. Its responsibility is to identify the individual components.
+6.3 Parser
+The parser takes the tokens and determines their grammatical structure.
+
+For example:
+CREATE TABLE students (id INT, name TEXT);
+
+The parser identifies:
+- Statement type: CREATE TABLE.
+- Table name: students.
+- Column 1: id.
+- Column 1 data type: INT.
+- Column 2: name.
+- Column 2 data type: TEXT.
+The eventual result should be a structured representation of the SQL statement, often called an Abstract Syntax Tree (AST) or statement representation.
+
+The parser passes this representation to the execution engine.
+6.4 Execution engine
+The execution engine performs the actual operation represented by a parsed query.
+
+For example:
+CREATE TABLE students (id INT, name TEXT);
+
+The execution engine should:
+1. Validate the table definition.
+2. Check whether the table already exists.
+3. Allocate metadata pages.
+4. Initialize the table's B+ Tree.
+5. Register the table in the catalog.
+6. Persist the changes.
+For an INSERT statement, it should:
+1. Identify the target table.
+2. Validate the supplied values against its schema.
+3. Serialize the record.
+4. Insert the record into the storage structure.
+5. Update the index.
+6. Ensure modified pages are persisted according to the storage policy.
+6.5 Catalog manager
+The catalog is the database's metadata management system.
+
+It tracks information about tables.
+
+For example:
+Database
+  |
+  +-- Catalog
+        |
+        +-- students
+        |     |
+        |     +-- Schema Page
+        |     +-- B+ Tree Root
+        |
+        +-- employees
+              |
+              +-- Schema Page
+              +-- B+ Tree Root
+
+The catalog is necessary because a database must know which tables exist and where their associated data structures are stored.
+6.6 B+ Tree indexing engine
+The B+ Tree is the indexing mechanism.
+
+Unlike a basic array or linked list, it supports efficient searching while keeping its structure balanced.
+
+Its responsibilities include:
+- Searching for a key.
+- Inserting a key.
+- Splitting a full leaf.
+- Splitting internal nodes.
+- Updating parent pointers and separators.
+- Deleting entries.
+- Maintaining tree balance.
+Each table should have its own B+ Tree.
+
+The tree stores keys and references to records rather than necessarily storing the complete record itself.
+6.7 Storage engine
+The storage engine is responsible for persistent database data.
+
+It works with fixed-size pages.
+
+For MiniDB:
+#define MINIDB_PAGE_SIZE 4096
+
+A database page is 4096 bytes.
+
+Instead of treating the database as one huge file, MiniDB divides the file into pages.
+Database File
+|
++------ Page 0 ------+ 4096 bytes
+|
++------ Page 1 ------+ 4096 bytes
+|
++------ Page 2 ------+ 4096 bytes
+|
++------ Page 3 ------+ 4096 bytes
+|
++--------------------+
+
+This gives the database a predictable unit of storage and makes it easier to implement indexing, buffering, and record management.
+6.8 Buffer pool
+The buffer pool will maintain frequently accessed database pages in RAM.
+
+Without a buffer pool, repeated operations may require repeated disk reads.
+
+The buffer pool should eventually provide:
+- Page loading.
+- Page caching.
+- Page pinning and unpinning.
+- Dirty-page tracking.
+- Page eviction.
+- Replacement policy.
+6.9 Transaction manager
+Transactions allow multiple database operations to be treated as a logical unit.
+
+The intended guarantees are the ACID properties:
+Property	Meaning
+Atomicity	A transaction either completes or is rolled back
+Consistency	Valid database constraints remain satisfied
+Isolation	Concurrent transactions do not interfere incorrectly
+Durability	Committed changes survive failures
+6.10 Write-Ahead Logging
+WAL is a reliability mechanism.
+
+The fundamental principle is:
+
+The log record describing a modification must be persisted before the corresponding modified database page is written to disk.
+
+This gives MiniDB the information necessary to recover database consistency after a crash.
+7. Database file organization
+The intended storage organization is:
+MiniDB Database File
+|
++-- Page 0 : Database Header
+|
++-- Page 1 : Catalog Root
+|
++-- Page 2 : Catalog Data
+|
++-- Page 3 : Table Schema
+|
++-- Page 4 : B+ Tree Root
+|
++-- Page 5 : B+ Tree Leaf
+|
++-- Page 6 : Record Storage
+|
++-- Page 7 : Additional Pages
+|
++-- ...
+
+This is a conceptual illustration, not a verified final page-allocation map.
+
+The actual allocation of pages will depend on the implementation of the catalog, B+ Tree, and record storage.
+
+The database header stores information necessary to open the database correctly.
+
+The catalog stores metadata.
+
+The table's indexing structure locates records.
+
+The page manager reads and writes the physical pages.
+Part III — Development Roadmap and Targets
+8. Five-day development plan
+The original project was organized into five milestones.
+Milestone	Main subsystem	Major targets
+Day 1	Storage Engine	Database files, pager, serialization, slotted pages
+Day 2	B+ Tree	Node architecture, insertion, searching, splitting, persistence
+Day 3	SQL Engine	Tokenizer, parser, catalog, execution, multi-table support
+Day 4	Buffer Pool & Transactions	Buffer management, transactions, concurrency
+Day 5	Finalization	WAL, recovery, integration testing, benchmarking
+The days represent development phases. Some features may require additional implementation and testing time.
+Day 1 — Storage Engine
+Targets:
+1. Initialize the repository.
+2. Define a database header.
+3. Implement database creation.
+4. Implement database opening and closing.
+5. Implement file-backed page management.
+6. Implement page allocation.
+7. Implement serialization and deserialization.
+8. Implement slotted pages.
+9. Support record insertion.
+10. Support record deletion.
+11. Support reuse of deleted slots.
+12. Verify persistence after reopening the file.
+Expected deliverable:
+
+A functioning storage layer capable of managing pages and storing records.
+Day 2 — B+ Tree
+Targets:
+1. Define B+ Tree structures.
+2. Define leaf and internal nodes.
+3. Define page-compatible node layouts.
+4. Implement initialization.
+5. Implement serialization and deserialization.
+6. Implement key searching.
+7. Implement leaf insertion.
+8. Implement internal-node insertion.
+9. Implement splitting.
+10. Maintain parent references and separator keys.
+11. Implement persistence.
+12. Support independent trees.
+Expected deliverable:
+
+A persistent B+ Tree implementation that can index keys and locate records.
+Day 3 — SQL Engine
+Targets:
+1. Implement SQL tokenization.
+2. Define token types.
+3. Implement SQL parsing.
+4. Represent parsed statements.
+5. Implement CREATE TABLE.
+6. Implement catalog management.
+7. Implement schema storage.
+8. Implement INSERT.
+9. Implement SELECT.
+10. Implement UPDATE.
+11. Implement DELETE.
+12. Support multiple tables.
+13. Connect the SQL engine to the B+ Tree and storage engine.
+Expected deliverable:
+
+A database that can accept and execute basic SQL statements.
+Day 4 — Buffer Pool and Transactions
+Targets:
+1. Implement buffer pool initialization.
+2. Implement page caching.
+3. Implement pin and unpin operations.
+4. Implement dirty-page tracking.
+5. Implement an eviction policy.
+6. Introduce transaction structures.
+7. Implement BEGIN.
+8. Implement COMMIT.
+9. Implement ROLLBACK.
+10. Introduce locking.
+11. Handle concurrent transactions.
+12. Verify transaction isolation behavior.
+Expected deliverable:
+
+A memory-managed storage system with basic transaction support.
+Day 5 — Finalization
+Targets:
+1. Implement WAL.
+2. Implement log sequence numbers.
+3. Implement transaction logging.
+4. Implement recovery.
+5. Integrate every subsystem.
+6. Build comprehensive integration tests.
+7. Test persistence.
+8. Test failure scenarios.
+9. Benchmark database operations.
+10. Improve error handling.
+11. Document architecture and limitations.
+12. Prepare the final GitHub repository.
+Expected deliverable:
+
+A documented, integrated MiniDB prototype with persistence and basic reliability mechanisms.
+Part IV — Work Completed So Far
+9. Overall development status
+Based on the recorded development progress through December 23, 2026:
+Component	Status	Recorded progress
+Project initialization	Completed	Directory structure and build system established
+Database file management	Implemented	Create, open, and close workflows tested
+Database header	Implemented	Magic number, version, page size, page count
+Pager	Implemented	Page allocation and file-backed page operations
+Serialization	Initial implementation	B+ Tree serialization tests passed
+Slotted pages	Implemented	Insert, retrieve, delete, slot reuse
+B+ Tree architecture	Implemented	Node structures and memory layout
+B+ Tree serialization	Initial implementation	Initialization and serialization tests passed
+B+ Tree searching	Requires verification	Full implementation not established by available logs
+B+ Tree insertion and splitting	Requires verification	Planned, but complete implementation not established
+B+ Tree deletion	Requires verification	Planned
+Multi-tree isolation	Tested	Independent tree contexts verified
+SQL tokenizer	Implemented	Tokenization test passed
+SQL parser	Initial implementation	CREATE, INSERT, SELECT parser tests passed
+Catalog manager	Implemented	Table metadata and persistence tests passed
+Multi-table support	Initial implementation	Independent table metadata and roots tested
+Execution engine	Initial implementation	CREATE TABLE tests passed
+INSERT execution	Requires verification	Not established by recorded execution tests
+SELECT execution	Requires verification	Not established by recorded execution tests
+UPDATE execution	Pending verification	Part of planned SQL engine
+DELETE execution	Pending verification	Part of planned SQL engine
+Buffer pool	Pending	Day 4
+Transactions	Pending	Day 4
+Concurrency control	Pending	Day 4
+WAL	Pending	Day 5
+Crash recovery	Pending	Day 5
+Benchmarking	Pending	Day 5
+The most important distinction is that a component's data structures, initialization, and isolated tests do not necessarily mean the complete feature is integrated.
+
+For example, having a B+ Tree node implementation does not automatically mean that SQL INSERT can persist records through that tree.
+
+That integration still needs to be verified.
+Part V — Detailed Implementation History
+10. Day 1: Storage Engine
+Day 1 established the foundation of MiniDB.
+
+Before implementing SQL or indexing, the database needed a mechanism to manage its own files and pages.
+10.1 Project initialization
+We created the project structure:
+MiniDB/
+|
++-- include/
+|
++-- src/
+|
++-- data/
+|
++-- build/
+|
++-- Makefile
+
+The purpose of each directory is:
+Directory	Responsibility
+include/	Header files, structures, constants, function declarations
+src/	C implementation files
+data/	Database files generated during execution
+build/	Compiled executables and test binaries
+We established a Makefile using GCC.
+
+The original compiler configuration was:
+CC = gcc
+CFLAGS = -Wall -Wextra -Werror -std=c11 -g
+
+These flags are important.
+- -Wall: Enables common compiler warnings.
+- -Wextra: Enables additional warnings.
+- -Werror: Treats warnings as errors.
+- -std=c11: Uses the C11 standard.
+- -g: Generates debugging information.
+The use of -Werror helped identify problems early instead of allowing potentially dangerous warnings to remain unnoticed.
+10.2 Database file creation
+We implemented database creation.
+
+The program successfully generated a database file:
+Database created successfully: data/test.db
+
+We verified the file size using:
+stat -c%s data/test.db
+
+Observed output:
+4096
+
+This confirmed that the database initially occupied one 4096-byte page.
+10.3 Database header
+We implemented a database header containing metadata.
+
+The observed output included:
+Magic Number: MINIDB01
+Version: 1
+Page Size: 4096
+Page Count: 1
+
+The magic number helps identify a valid MiniDB file.
+
+The version allows future format changes.
+
+The page size defines the database's storage unit.
+
+The page count tracks allocated pages.
+
+The header is essential because the database must be able to reconstruct its state when reopening a file.
+10.4 Pager implementation
+We then implemented the pager.
+
+The pager acts as the interface between the logical database components and the physical file.
+
+Rather than making every subsystem independently perform low-level file operations, the pager provides a shared page-management layer.
+
+The recorded execution confirmed:
+Allocating a new page...
+Page 1 allocated successfully.
+
+The pager also supported writing and retrieving database pages.
+
+The important abstraction is:
+Database Components
+        |
+        v
+      Pager
+        |
+        v
+    File I/O
+        |
+        v
+   Database File
+
+This abstraction will become especially important when the buffer pool is introduced.
+10.5 Slotted page implementation
+After the pager, we implemented slotted pages.
+
+A slotted page is a page organization technique for storing variable-length records.
+
+Instead of assuming all records occupy the same number of bytes, the page stores record data in one region and maintains a slot directory that identifies where each record is stored.
+
+The observed initial page state was:
+Number of slots: 0
+Free space start: 8
+Free space end: 4096
+
+After inserting records:
+Number of slots: 3
+Free space start: 20
+Free space end: 4000
+
+The inserted records were:
+Slot 0: Alice
+Slot 1: Bob
+Slot 2: Charlie
+
+The slotted page therefore demonstrated the ability to manage multiple records within a single database page.
+10.6 Record deletion and slot reuse
+We also implemented record deletion.
+
+The recorded test demonstrated:
+Retrieved records before deletion:
+
+Alice
+Bob
+Charlie
+
+Deleted Bob (Slot 1)
+
+Verified deletion
+
+Reused deleted slot ID 1
+
+This is an important feature.
+
+Rather than permanently increasing the number of slots every time a new record is inserted, the implementation can reuse an available slot.
+
+It reduces unnecessary slot-directory growth.
+
+It also introduces an important design consideration for later stages: a deleted slot must not accidentally make an old record reference appear valid.
+
+A more advanced design could use slot generations to distinguish old record identifiers from reused slots.
+10.7 Persistence testing
+We tested the storage workflow:
+Create Database
+      |
+      v
+Allocate Pages
+      |
+      v
+Insert Records
+      |
+      v
+Write Page
+      |
+      v
+Close Database
+      |
+      v
+Reopen Database
+      |
+      v
+Retrieve Records
+
+The program successfully reopened the database and retrieved the previously stored records.
+
+This confirmed that the storage work went beyond simply maintaining records in memory.
+
+Day 1 outcome: A functioning initial storage foundation with database file management, pages, and slotted-page records.
+11. Day 2: B+ Tree implementation
+Day 2 focused on the indexing engine.
+
+The motivation was straightforward: sequentially examining every record is inefficient when the database grows.
+
+We therefore started implementing a B+ Tree.
+11.1 Why a B+ Tree?
+Suppose a table contains one million records.
+
+A sequential search may need to inspect a large number of records.
+
+A balanced B+ Tree can locate entries through a comparatively small number of node accesses.
+
+Its structure has two types of nodes:
+
+Internal nodes
+
+These contain separator keys and child pointers.
+
+They guide the search.
+
+Leaf nodes
+
+These contain indexed keys and associated record references.
+
+The intended structure is:
+                 [ 20 | 40 ]
+                 /    |    \
+                /     |     \
+               /      |      \
+        [5|10|15] [25|30|35] [45|50|55]
+
+This is a conceptual diagram rather than the exact serialized MiniDB node format.
+11.2 Initial B+ Tree architecture
+We introduced:
+include/btree.h
+src/btree.c
+
+The header defined the B+ Tree structures and constants.
+
+Recorded constants included:
+#define MINIDB_PAGE_SIZE 4096
+#define BTREE_MAX_INTERNAL_KEYS 510
+#define BTREE_MAX_LEAF_KEYS 408
+
+The implementation also introduced structures such as:
+- BTree
+- BTreeNodeHeader
+- BTreeInternalNode
+- BTreeLeafNode
+- RecordLocation
+The exact final declarations should be checked against the current repository.
+11.3 RecordLocation
+The RecordLocation structure is particularly important.
+
+The B+ Tree should locate records without necessarily storing the whole record inside each leaf entry.
+
+Instead, an entry can hold a reference to the record's location.
+
+Conceptually:
+B+ Tree Leaf
+|
++-- Key: 101
+|     |
+|     +-- Page ID: 5
+|     +-- Slot ID: 2
+|
++-- Key: 102
+      |
+      +-- Page ID: 5
+      +-- Slot ID: 3
+
+The application can then use the page and slot identifiers to retrieve the full record.
+
+We encountered an important memory-layout issue here.
+
+The RecordLocation structure occupied 8 bytes.
+
+This raised concerns about the maximum number of entries fitting into a 4096-byte page.
+
+This is an example of why database systems need careful low-level memory-layout planning.
+11.4 Serialization and deserialization
+We discussed serialization and deserialization during this phase.
+
+Serialization means converting a structure into a representation that can be written to disk.
+
+For example:
+In-memory B+ Tree Node
+          |
+          v
+     Serialization
+          |
+          v
+      Byte Array
+          |
+          v
+       Disk Page
+
+Deserialization performs the reverse operation:
+       Disk Page
+          |
+          v
+     Deserialization
+          |
+          v
+In-memory B+ Tree Node
+
+This is necessary because the database cannot simply assume that a C structure's memory layout is a permanent disk format.
+
+Potential problems include:
+- Compiler-dependent structure padding.
+- Endianness.
+- Different integer representations.
+- Pointer values that are meaningless after restarting the program.
+The long-term approach should use explicit disk formats rather than writing arbitrary native memory layouts directly.
+11.5 B+ Tree structure initialization
+The program produced the following memory-layout information:
+Database page size: 4096 bytes
+BTreeNodeHeader size: 8 bytes
+RecordLocation size: 8 bytes
+BTreeInternalNode size: 4092 bytes
+BTreeLeafNode size: 4908 bytes
+
+This output highlighted a critical design problem.
+
+The internal node was close to the page size, but the leaf node was larger than the page.
+
+A database page should not require a leaf node to occupy more than one page unless the format explicitly supports that arrangement.
+
+This is something to resolve before considering the B+ Tree disk representation complete.
+
+Possible solutions include:
+1. Correcting the maximum-key calculations.
+2. Designing compact node structures.
+3. Separating logical in-memory structures from serialized page layouts.
+4. Storing additional metadata outside the page payload where appropriate.
+5. Using explicit encoding and decoding routines.
+11.6 B+ Tree tests
+The following progress was recorded:
+- B+ Tree initialization tests.
+- Serialization tests.
+- Deserialization-related tests.
+- Node-structure checks.
+These tests passed according to the recorded logs.
+
+However, the full functional B+ Tree must still be verified for searching, insertion, splitting, deletion, and persistence.
+11.7 Independent B+ Tree contexts
+Later, as part of the multi-table work, we performed an important isolation test.
+
+Observed output:
+Tree A root: 1
+Tree B root: 2
+
+Inserted 500 keys into each tree.
+
+PASS: Multi-tree isolation verified.
+
+ALL B+ TREE CONTEXT TESTS PASSED!
+
+This established that separate B+ Tree contexts could maintain independent root information and accept independently inserted keys.
+
+Day 2 outcome: Initial B+ Tree architecture, node structures, serialization-related tests, and independent tree-context testing.
+
+The main outstanding concern is confirming a correct page-sized representation and completing all functional tree operations.
+12. Day 3: SQL Engine and Multi-table support
+Day 3 moved MiniDB from a low-level storage project toward a relational database interface.
+
+The development branch was:
+day3-multi-table-support
+
+This phase introduced three major areas:
+1. SQL tokenizer.
+2. SQL parser and execution.
+3. Catalog and multi-table support.
+12.1 SQL tokenizer
+We implemented:
+src/tokenizer.c
+include/tokenizer.h
+
+The tokenizer converts a SQL query into tokens.
+
+The recorded test query was:
+INSERT INTO users VALUES (1, 'Swapnil', 24);
+
+The output reported 13 tokens.
+
+The tokenizer header defined:
+- A TokenType enumeration.
+- A token structure.
+- Token-related declarations.
+The tokenizer is the first stage in processing SQL.
+12.2 SQL parser
+We implemented:
+src/parser.c
+
+The parser consumes tokens and constructs a representation of the SQL statement.
+
+Recorded parser tests passed for:
+- CREATE TABLE.
+- INSERT.
+- SELECT.
+This means that the parser could recognize the tested statements.
+
+It does not yet establish full execution support for each statement.
+12.3 Multi-tree isolation
+We strengthened the B+ Tree architecture to support multiple tree contexts.
+
+This was important because multi-table databases require multiple independent indexes.
+
+The tree-context tests verified that two separate trees could maintain distinct root identifiers and accept independent key insertion.
+12.4 Catalog implementation
+We introduced:
+src/catalog.c
+
+The catalog maintains database-level table metadata.
+
+Recorded tests demonstrated:
+Catalog initialized.
+
+Root page: 1
+
+Created tables:
+    students
+    employees
+
+The two tables had separate B+ Tree roots and schema pages.
+
+The test also verified:
+- Duplicate table rejection.
+- Catalog persistence.
+These are significant achievements because the database now has an initial mechanism for tracking multiple tables.
+12.5 Database header changes
+We updated:
+include/database.h
+src/database.c
+
+The database structure was extended to include:
+uint32_t catalog_root_page_id;
+
+The recorded structure included:
+typedef struct {
+    Pager pager;
+    uint32_t root_page_id;
+    uint32_t catalog_root_page_id;
+} Database;
+
+This is important because the database now needs to track more than just a single data-tree root.
+
+The catalog requires its own persistent root reference.
+12.6 Execution engine
+We introduced:
+src/execution.c
+
+The execution layer connects parsed SQL statements to actual database operations.
+
+Recorded tests included:
+CREATE TABLE students
+Duplicate table rejected
+CREATE TABLE employees
+
+The tests also confirmed:
+PASS: students table found in catalog.
+PASS: Table schema verified.
+PASS: employees table found in catalog.
+
+This confirms the initial CREATE TABLE and catalog-integration workflow.
+
+The next major requirement is to implement and verify complete record insertion and retrieval through this architecture.
+12.7 Updated build system
+The Makefile was updated to include the new sources.
+
+The recorded source list included:
+src/btree.c
+src/catalog.c
+src/database.c
+src/execution.c
+src/main.c
+src/pager.c
+src/parser.c
+src/slotted_page.c
+src/tokenizer.c
+
+This shows the project moving from a small storage prototype to a more modular database system.
+12.8 Day 3 outcome
+By the recorded end of Day 3:
+- SQL tokenization had been implemented and tested.
+- Initial parsing of CREATE, INSERT, and SELECT had been tested.
+- Multi-tree isolation had been verified.
+- Catalog initialization and persistence had been tested.
+- Multiple table metadata had been tested.
+- Initial CREATE TABLE execution had been tested.
+This is the point from which the next phase should continue.
+
+The immediate objective is not to begin WAL or crash recovery yet.
+
+First, the complete SQL-to-storage path needs to be established.
+Part VI — Complete File-by-File Documentation
+13. Current project structure
+Based on the source files and build configuration recorded during development, the project has the following structure:
+MiniDB/
+|
++-- include/
+|   |
+|   +-- database.h
+|   +-- pager.h
+|   +-- slotted_page.h
+|   +-- btree.h
+|   +-- tokenizer.h
+|   +-- parser.h
+|   +-- catalog.h
+|   +-- execution.h
+|
++-- src/
+|   |
+|   +-- main.c
+|   +-- database.c
+|   +-- pager.c
+|   +-- slotted_page.c
+|   +-- btree.c
+|   +-- tokenizer.c
+|   +-- parser.c
+|   +-- catalog.c
+|   +-- execution.c
+|
++-- data/
+|   |
+|   +-- test.db
+|   +-- slotted_test.db
+|
++-- build/
+|
++-- Makefile
+|
++-- README.md
+
+Some filenames above are inferred from the implementation structure and recorded includes; the current existence and exact contents of every header, README.md, and test file need repository verification.
+
+The following sections document the responsibilities of each known file.
+14. Header files: include/
+Header files define interfaces shared across source files.
+
+They typically contain:
+- Structures.
+- Enumerations.
+- Constants.
+- Function prototypes.
+- Include guards.
+- Required type declarations.
+14.1 include/database.h
+Purpose: Defines the database abstraction.
+
+It represents an open MiniDB database.
+
+Recorded structure:
+#ifndef DATABASE_H
+#define DATABASE_H
+
+#include "pager.h"
+
+typedef struct {
+    Pager pager;
+    uint32_t root_page_id;
+    uint32_t catalog_root_page_id;
+} Database;
+
+int database_create(Database *db, const char *filename);
+
+int database_open(Database *db, const char *filename);
+
+void database_close(Database *db);
+
+#endif
+
+This is representative of the recorded declarations; the current file may include additional fields or declarations.
+
+The major responsibilities are:
+1. Track the pager associated with the database.
+2. Track database-level roots.
+3. Expose database creation.
+4. Expose database opening.
+5. Expose database closing.
+The Database structure acts as a central context passed to other subsystems.
+
+Dependencies: pager.h.
+
+Future improvements:
+- Define database format version compatibility.
+- Validate database headers during opening.
+- Handle corrupt or incomplete files.
+- Manage catalog metadata.
+- Integrate buffer-pool state.
+14.2 include/pager.h
+Purpose: Defines the pager interface.
+
+The pager manages fixed-size pages inside the database file.
+
+Its responsibilities include:
+- Opening a database file.
+- Reading pages.
+- Writing pages.
+- Allocating pages.
+- Maintaining page-count information.
+- Closing the underlying file.
+The pager should hide low-level file I/O details from higher-level database components.
+
+Dependencies: Standard C file and integer types; database constants may be shared through an appropriate common header.
+
+Future improvements:
+- Integrate a buffer pool.
+- Implement explicit page flushing.
+- Track dirty pages.
+- Improve error handling.
+- Support safe page allocation and recovery.
+14.3 include/slotted_page.h
+Purpose: Defines the slotted-page storage format.
+
+This header should describe:
+- Page header.
+- Slot entry.
+- Record location.
+- Slotted-page functions.
+The slotted page provides a way to place variable-length records inside a fixed-size page.
+
+Its interface is used when inserting, retrieving, or deleting records.
+
+Future improvements:
+- Record-size validation.
+- Compaction of fragmented page space.
+- Slot-generation identifiers.
+- Stronger handling of deleted slots.
+- Explicit disk-format definitions.
+14.4 include/btree.h
+Purpose: Defines the B+ Tree data structures and interface.
+
+The recorded definitions included:
+#define MINIDB_PAGE_SIZE 4096
+#define BTREE_MAX_INTERNAL_KEYS 510
+#define BTREE_MAX_LEAF_KEYS 408
+
+The header also included:
+- RecordLocation.
+- BTree.
+- BTreeNodeHeader.
+- BTreeInternalNode.
+- BTreeLeafNode.
+- Function prototypes.
+The exact declarations must be checked before changing the structure sizes.
+
+The central responsibility is to make B+ Tree operations accessible to the execution engine and catalog.
+
+Future improvements:
+- Confirm all node sizes.
+- Establish page-compatible serialization.
+- Implement complete split logic.
+- Implement searching and deletion.
+- Add linked leaf traversal where required.
+- Persist the tree root and node references correctly.
+14.5 include/tokenizer.h
+Purpose: Defines the SQL token representation.
+
+The recorded header contained a TokenType enumeration and a token structure.
+
+The token types represent different SQL components.
+
+Examples:
+KEYWORD
+IDENTIFIER
+NUMBER
+STRING
+OPERATOR
+COMMA
+LEFT_PAREN
+RIGHT_PAREN
+SEMICOLON
+
+These are illustrative categories; the exact enum members depend on the current implementation.
+
+The tokenizer header provides the common data format consumed by the parser.
+
+Future improvements:
+- Better lexical validation.
+- Escape-sequence support.
+- Negative-number handling.
+- Multi-character operators.
+- Improved malformed-input detection.
+- End-of-input handling.
+14.6 include/parser.h
+Purpose: Defines the parser interface.
+
+This should expose the structures and functions required to convert tokens into parsed SQL statements.
+
+The parser should separate SQL syntax recognition from execution.
+
+A good design should represent statements such as:
+CREATE TABLE students (...);
+
+as structured data rather than executing operations while reading tokens.
+
+Future improvements:
+- Define a consistent AST or statement representation.
+- Improve error reporting.
+- Support WHERE expressions.
+- Validate syntax completely.
+- Add INSERT value-list support.
+- Add UPDATE and DELETE statement support.
+14.7 include/catalog.h
+Purpose: Defines catalog functionality.
+
+The catalog provides metadata about tables.
+
+It should support:
+- Catalog initialization.
+- Table creation.
+- Table lookup.
+- Duplicate-name rejection.
+- Schema metadata.
+- B+ Tree root references.
+- Persistent catalog loading.
+The catalog is necessary for multiple-table support.
+14.8 include/execution.h
+Purpose: Defines SQL execution interfaces.
+
+The execution engine consumes parsed statements and performs the corresponding database operations.
+
+It should serve as the connection between:
+Parser
+  |
+  v
+Execution Engine
+  |
+  +-- Catalog
+  |
+  +-- B+ Tree
+  |
+  +-- Storage Engine
+
+Future improvements:
+- Complete statement execution.
+- Type validation.
+- Predicate evaluation.
+- Record serialization.
+- Result-set handling.
+- Transactions.
+- Error propagation.
+15. Source files: src/
+15.1 src/main.c
+Purpose: Main program entry point.
+
+Responsibilities include:
+- Initialize the database.
+- Open or create database files.
+- Run the SQL command-line interface.
+- Read commands.
+- Invoke SQL processing.
+- Print output.
+- Close the database.
+A clean architecture should keep main.c relatively small.
+
+It should coordinate other components rather than implementing indexing or storage logic itself.
+
+Expected future role:
+main()
+  |
+  v
+Read SQL
+  |
+  v
+Tokenize
+  |
+  v
+Parse
+  |
+  v
+Execute
+  |
+  v
+Display Results
+
+15.2 src/database.c
+Purpose: Implements the database interface.
+
+This file contains the implementation corresponding to database.h.
+
+Responsibilities include:
+1. Creating database files.
+2. Writing the database header.
+3. Opening existing database files.
+4. Reading metadata.
+5. Initializing the pager.
+6. Maintaining page and catalog references.
+7. Closing the database.
+This file provides the top-level lifecycle management of a MiniDB database instance.
+15.3 src/pager.c
+Purpose: Implements page-level database file operations.
+
+Responsibilities include:
+- File-backed page reads.
+- File-backed page writes.
+- Page allocation.
+- Page-count management.
+- Page initialization.
+- File closure.
+The pager is the storage abstraction on which the B+ Tree and catalog can depend.
+
+It should not contain SQL-specific logic.
+15.4 src/slotted_page.c
+Purpose: Implements record management inside a page.
+
+Responsibilities include:
+- Initializing slotted pages.
+- Inserting records.
+- Reading records.
+- Deleting records.
+- Managing slot entries.
+- Reusing deleted slots.
+- Tracking free space.
+This file connects the logical record representation with physical storage.
+
+An important future task is ensuring that page fragmentation and free-space accounting remain correct after multiple insertions and deletions.
+15.5 src/btree.c
+Purpose: Implements the B+ Tree indexing engine.
+
+This file is one of the most important components in the project.
+
+Its responsibilities should include:
+- B+ Tree initialization.
+- Leaf-node creation.
+- Internal-node creation.
+- Searching.
+- Insertion.
+- Splitting.
+- Parent updates.
+- Deletion.
+- Serialization.
+- Deserialization.
+- Persistent node access.
+The B+ Tree should ultimately work with page identifiers rather than depending on native memory pointers for persistent relationships.
+
+This ensures that the tree remains valid after the program restarts.
+15.6 src/tokenizer.c
+Purpose: Implements SQL lexical analysis.
+
+It receives SQL text and produces a token sequence.
+
+For example:
+SELECT * FROM students;
+
+becomes a sequence similar to:
+SELECT
+ASTERISK
+FROM
+IDENTIFIER(students)
+SEMICOLON
+
+The tokenizer should be independent of storage and indexing.
+15.7 src/parser.c
+Purpose: Implements SQL syntactic analysis.
+
+The parser processes tokens and identifies valid statements.
+
+It determines:
+- Statement type.
+- Table identifiers.
+- Column lists.
+- Value lists.
+- Conditions.
+- Assignment expressions.
+The parser should return errors for invalid syntax rather than allowing malformed statements to reach the execution layer.
+15.8 src/catalog.c
+Purpose: Implements table metadata management.
+
+It manages information about database tables.
+
+Responsibilities include:
+- Initializing the catalog.
+- Creating table metadata.
+- Finding tables by name.
+- Rejecting duplicates.
+- Saving schema information.
+- Tracking tree roots.
+- Restoring catalog state.
+This component is essential for persistent multi-table support.
+15.9 src/execution.c
+Purpose: Implements parsed SQL statement execution.
+
+It interprets the parsed representation and calls the appropriate subsystem.
+
+Examples:
+CREATE TABLE
+     |
+     v
+Catalog
+     |
+     v
+Schema Page
+     |
+     v
+B+ Tree Initialization
+
+And eventually:
+INSERT
+  |
+  v
+Schema Validation
+  |
+  v
+Record Serialization
+  |
+  v
+Slotted Page
+  |
+  v
+B+ Tree Index Update
+
+The second workflow is a target architecture; the complete integration still needs verification.
+16. Makefile
+The Makefile controls compilation.
+
+The recorded configuration was:
+CC = gcc
+
+CFLAGS = -Wall -Wextra -Werror -std=c11 -g
+
+Its source list included:
+src/btree.c
+src/catalog.c
+src/database.c
+src/execution.c
+src/main.c
+src/pager.c
+src/parser.c
+src/slotted_page.c
+src/tokenizer.c
+
+The Makefile should eventually manage:
+make
+make test
+make clean
+
+A more mature build system should also generate individual test binaries.
+
+For example:
+build/
+|
++-- minidb
+|
++-- test_pager
+|
++-- test_slotted_page
+|
++-- test_btree
+|
++-- test_tokenizer
+|
++-- test_parser
+|
++-- test_catalog
+|
++-- test_execution
+|
++-- test_integration
+
+17. Data directory
+The data/ directory contains database files generated during testing.
+
+Recorded examples include:
+data/test.db
+data/slotted_test.db
+
+These files are runtime data, not source code.
+
+A .gitignore should generally prevent generated database files and compiled binaries from being accidentally committed.
+
+A suitable starting point:
+build/
+data/*.db
+*.o
+*.log
+
+The exact decision about whether to commit sample databases should depend on whether they are intentionally maintained as test fixtures.
+Part VII — Remaining Work: Detailed Implementation Plan
+18. Most important immediate objective
+The next phase should begin by stabilizing the Day 3 SQL engine.
+
+We should not immediately jump into transactions or WAL.
+
+There are several dependencies that need to work first:
+SQL Query
+    |
+    v
+Tokenizer
+    |
+    v
+Parser
+    |
+    v
+Execution Engine
+    |
+    v
+Catalog Lookup
+    |
+    v
+B+ Tree
+    |
+    v
+Record Storage
+    |
+    v
+Pager
+    |
+    v
+Database File
+
+The most important next milestone is to demonstrate that a record inserted through SQL can be retrieved through SQL after restarting MiniDB.
+
+For example:
+CREATE TABLE students (
+    id INT,
+    name TEXT,
+    age INT
+);
+
+INSERT INTO students VALUES (1, 'Swapnil', 24);
+
+SELECT * FROM students;
+
+Then close the database, reopen it, and run:
+SELECT * FROM students;
+
+The same record should be returned.
+
+This would demonstrate an end-to-end persistent SQL workflow.
+19. Day 3 completion plan
+Task 1: Inspect and stabilize the current architecture
+Before adding features, inspect every existing source and header file.
+
+Check:
+- Structure definitions.
+- Function declarations.
+- Function implementations.
+- Dependencies.
+- Ownership of allocated memory.
+- Error-handling conventions.
+- Page allocation.
+- Serialization formats.
+- Database metadata.
+Pay particular attention to the relationship between the following:
+Database
+  |
+  +-- Pager
+  |
+  +-- Catalog Root
+  |
+  +-- Table Metadata
+  |
+  +-- B+ Tree
+  |
+  +-- Slotted Pages
+
+The architecture should have one consistent representation of persistent page identifiers.
+
+Avoid unnecessary duplicate root references across unrelated components.
+
+Deliverable: A stable architecture with clearly defined interfaces.
+Task 2: Complete database catalog lookup
+The catalog currently has evidence of creation and persistence testing.
+
+Next, verify that it can correctly load and find tables after reopening the database.
+
+Example:
+CREATE TABLE students (id INT, name TEXT);
+
+Restart MiniDB.
+
+Then attempt:
+INSERT INTO students VALUES (1, 'Swapnil');
+
+The catalog must identify the existing table and provide its schema and root page information.
+
+Required operations:
+catalog_init()
+catalog_create_table()
+catalog_find_table()
+catalog_load()
+catalog_save()
+
+These names are proposed interface examples, not claims about the current declarations.
+
+Deliverable: Persistent catalog lookup.
+Task 3: Complete schema management
+Every table needs a schema.
+
+For example:
+CREATE TABLE students (
+    id INT,
+    name TEXT,
+    age INT
+);
+
+A possible logical schema representation:
+Table: students
+
+Columns:
+---------------------------------
+Name       Type
+---------------------------------
+id         INT
+name       TEXT
+age        INT
+---------------------------------
+
+The schema should describe:
+- Table name.
+- Number of columns.
+- Column names.
+- Column types.
+- Column constraints, when supported.
+The schema must be serialized and stored persistently.
+
+For the initial implementation, support only a small number of data types.
+
+Recommended starting types:
+INT
+TEXT
+
+Additional types can be introduced later.
+
+Deliverable: Schema creation, loading, and validation.
+Task 4: Implement record serialization
+SQL values need to become a binary record representation.
+
+For example:
+INSERT INTO students VALUES (1, 'Swapnil', 24);
+
+Logical record:
+id   = 1
+name = Swapnil
+age  = 24
+
+Possible serialized record:
+Record Header
+|
++-- id
+|
++-- name length
+|
++-- name bytes
+|
++-- age
+
+The exact encoding must be documented.
+
+A variable-length text representation should include sufficient length information to identify the end of each field.
+
+Deserialization should reconstruct values using the table schema.
+
+Important: Do not assume that a C structure written directly to disk is a stable serialization format.
+
+Deliverable: Schema-aware record encoding and decoding.
+Task 5: Implement INSERT execution
+INSERT should connect all the existing components.
+
+Example:
+INSERT INTO students VALUES (1, 'Swapnil', 24);
+
+The workflow:
+SQL INSERT
+    |
+    v
+Tokenizer
+    |
+    v
+Parser
+    |
+    v
+Execution Engine
+    |
+    v
+Catalog Lookup
+    |
+    v
+Schema Validation
+    |
+    v
+Record Serialization
+    |
+    v
+Slotted Page
+    |
+    v
+B+ Tree
+    |
+    v
+Pager
+    |
+    v
+Disk
+
+The execution engine should handle:
+- Nonexistent table.
+- Incorrect number of values.
+- Invalid data type.
+- Invalid record size.
+- Duplicate primary key, when constraints are implemented.
+- Insufficient space.
+- Storage failures.
+A useful initial test:
+CREATE TABLE students (id INT, name TEXT);
+
+INSERT INTO students VALUES (1, 'Swapnil');
+INSERT INTO students VALUES (2, 'Amit');
+INSERT INTO students VALUES (3, 'Rahul');
+
+Deliverable: Successfully insert records through SQL and persist them.
+Task 6: Implement SELECT execution
+This should be the next major feature.
+
+Initially support:
+SELECT * FROM students;
+
+Then:
+SELECT id, name FROM students;
+
+A possible execution workflow:
+SELECT Query
+     |
+     v
+Find Table
+     |
+     v
+Load Schema
+     |
+     v
+Locate Records
+     |
+     v
+Read Pages
+     |
+     v
+Deserialize Records
+     |
+     v
+Format Result
+     |
+     v
+Display Output
+
+The first version can perform a full table scan.
+
+That is acceptable for an educational database.
+
+Once the B+ Tree integration is complete, indexed lookup can be introduced.
+
+A useful later extension:
+SELECT * FROM students WHERE id = 2;
+
+Deliverable: SQL record retrieval.
+Task 7: Complete functional B+ Tree integration
+This task is closely related to INSERT and SELECT.
+
+Before relying on the B+ Tree in the execution engine, verify its core operations.
+
+Recommended implementation order:
+1. Search in an existing tree.
+2. Insert into a leaf with available capacity.
+3. Split a full leaf.
+4. Update the parent.
+5. Split internal nodes.
+6. Create a new root.
+7. Support repeated insertions.
+8. Verify ordering.
+9. Implement deletion.
+10. Verify tree persistence.
+The earlier 500 keys into each tree context test is useful, but the functional tests need to establish that the required search and balancing invariants hold.
+
+The leaf-node page-size issue should be resolved before completing persistent tree integration.
+
+Deliverable: A tested persistent B+ Tree.
+Task 8: Implement WHERE conditions
+Once basic SELECT works, introduce filtering.
+
+Initial target:
+SELECT * FROM students WHERE id = 2;
+
+Then:
+SELECT * FROM students WHERE age > 20;
+
+Initial operators:
+=
+!=
+<
+>
+<=
+>=
+
+The execution engine should evaluate expressions against retrieved records.
+
+The first implementation can scan all records.
+
+B+ Tree-based index lookup should be an optimization introduced after the basic filtering implementation works.
+
+Deliverable: Basic conditional queries.
+Task 9: Implement UPDATE
+Example:
+UPDATE students
+SET age = 25
+WHERE id = 1;
+
+The engine should:
+1. Identify the table.
+2. Load its schema.
+3. Evaluate the WHERE condition.
+4. Retrieve matching records.
+5. Apply the modification.
+6. Serialize the changed records.
+7. Update storage.
+8. Maintain index consistency.
+For the initial version, only update non-indexed fields, if the index is based on id.
+
+Later, support updates to indexed fields with careful index maintenance.
+
+Deliverable: Persistent record modification.
+Task 10: Implement DELETE
+Example:
+DELETE FROM students WHERE id = 2;
+
+The execution engine should:
+1. Locate matching records.
+2. Identify their storage locations.
+3. Delete or mark their slots as available.
+4. Update the relevant index entries.
+5. Persist modifications.
+This should reuse the slotted-page deletion functionality developed during Day 1.
+
+Deliverable: Persistent SQL DELETE functionality.
+20. Day 4: Buffer Pool and Transaction Management
+After basic SQL operations work, the next major objective is improving memory management and transaction reliability.
+20.1 Buffer pool architecture
+A buffer pool stores frequently accessed disk pages in RAM.
+
+Possible structure:
+                BUFFER POOL
+                     |
+          +----------+----------+
+          |          |          |
+          v          v          v
+       Frame 0    Frame 1    Frame 2
+          |          |          |
+          v          v          v
+       Page 1     Page 5     Page 8
+
+Each buffer frame should track:
+- Page identifier.
+- Page data.
+- Dirty status.
+- Pin count.
+- Validity.
+- Replacement metadata.
+20.2 Buffer pool implementation tasks
+Task A — Define structures
+
+Introduce:
+include/buffer_pool.h
+src/buffer_pool.c
+
+The proposed buffer-pool structure should contain:
+- A fixed number of frames.
+- Frame metadata.
+- A mapping from page IDs to frames.
+- Replacement-policy metadata.
+Task B — Fetch page
+
+The system should:
+1. Check whether the page is already cached.
+2. Return the cached page when present.
+3. Otherwise choose an available frame.
+4. Evict an eligible page when necessary.
+5. Read the required page from the pager.
+6. Return the page to the caller.
+Task C — Pin and unpin
+
+Pinning prevents a page from being evicted while a component is using it.
+
+Unpinning signals that the page can become eligible for replacement.
+
+Task D — Dirty pages
+
+A dirty page is a page that has been modified in memory.
+
+The buffer pool should know when such pages need to be written back to disk.
+
+Task E — Replacement strategy
+
+Implement a replacement algorithm.
+
+LRU (Least Recently Used) is a reasonable initial choice.
+
+It attempts to evict pages that have not been accessed recently.
+20.3 Transactions
+Introduce:
+include/transaction.h
+src/transaction.c
+
+The transaction manager will coordinate database operations.
+
+A transaction should have an identifier and a state.
+
+Possible states:
+ACTIVE
+COMMITTED
+ABORTED
+
+Initial interface:
+BEGIN;
+COMMIT;
+ROLLBACK;
+
+20.4 Transaction implementation
+A reasonable development order:
+1. Define transaction structures.
+2. Track active transactions.
+3. Establish a transaction boundary.
+4. Track modified pages.
+5. Implement commit.
+6. Implement rollback.
+7. Connect transaction operations to execution.
+8. Verify persistence and failure behavior.
+There is an important architectural decision here.
+
+A simple first transaction implementation can use a single-writer model and before-images or undo information.
+
+Supporting full isolation between concurrent transactions is a separate and more difficult task.
+
+Do not claim ACID compliance merely because BEGIN, COMMIT, and ROLLBACK commands exist.
+
+Each property needs corresponding implementation and tests.
+20.5 Concurrency control
+Introduce a locking mechanism.
+
+Possible initial design:
+Transaction A
+     |
+     v
+ Lock Page 5
+     |
+     v
+ Modify Page 5
+
+Transaction B
+     |
+     v
+ Request Page 5
+     |
+     v
+ Wait for Lock
+
+Begin with a simple page-level locking approach.
+
+Later, introduce shared and exclusive locks.
+
+Day 4 deliverable: Buffer-pool caching and an initial transaction system with explicitly documented isolation guarantees.
+21. Day 5: WAL, Recovery, and Finalization
+21.1 Write-Ahead Log
+Introduce:
+include/wal.h
+src/wal.c
+
+The WAL stores information describing database changes.
+
+A simplified example:
+LSN  Transaction  Operation
+--------------------------------
+1    T1           BEGIN
+2    T1           PAGE_UPDATE
+3    T1           COMMIT
+
+Actual log entries will need sufficient information to support the chosen undo/redo design.
+21.2 WAL implementation tasks
+1. Define log record formats.
+2. Define log sequence numbers.
+3. Store transaction identifiers.
+4. Record page changes.
+5. Append log entries.
+6. Flush log records.
+7. Enforce write-ahead ordering.
+8. Integrate logging with page writes.
+9. Record commit information.
+10. Test recovery.
+21.3 Crash recovery
+The objective is to restore the database after an unexpected shutdown.
+
+For a suitable initial design, implement recovery using WAL records and a documented redo/undo policy.
+
+A simple first recovery architecture:
+       Database Startup
+              |
+              v
+         Read WAL
+              |
+              v
+      Analyze Log Records
+              |
+              v
+      Identify Transactions
+              |
+        +-----+------+
+        |            |
+        v            v
+     Committed   Uncommitted
+        |            |
+        v            v
+       REDO         UNDO
+        |            |
+        +------+-----+
+               |
+               v
+         Consistent DB
+
+This is a conceptual workflow. The precise recovery algorithm depends on the logging design.
+21.4 Integration testing
+All subsystems should be tested together.
+
+Important workflows:
+
+Test 1: Basic database operation
+CREATE TABLE students (id INT, name TEXT);
+INSERT INTO students VALUES (1, 'Swapnil');
+SELECT * FROM students;
+
+Test 2: Multiple tables
+CREATE TABLE students (id INT, name TEXT);
+CREATE TABLE employees (id INT, salary INT);
+
+INSERT INTO students VALUES (1, 'Swapnil');
+INSERT INTO employees VALUES (1, 50000);
+
+SELECT * FROM students;
+SELECT * FROM employees;
+
+Test 3: Restart persistence
+Create database
+Insert records
+Close database
+Restart MiniDB
+Retrieve records
+
+Test 4: UPDATE
+UPDATE students SET name = 'Amit' WHERE id = 1;
+SELECT * FROM students;
+
+Test 5: DELETE
+DELETE FROM students WHERE id = 1;
+SELECT * FROM students;
+
+Test 6: Transaction rollback
+BEGIN;
+
+INSERT INTO students VALUES (2, 'Rahul');
+
+ROLLBACK;
+
+SELECT * FROM students;
+
+The inserted record should not be visible after a successful rollback.
+
+Test 7: Recovery
+
+Simulate a crash at appropriate points in a controlled test harness, restart MiniDB, and verify that the database recovers to the documented transactional state.
+21.5 Benchmarking
+MiniDB should be benchmarked after integration.
+
+Suggested measurements:
+Benchmark	What it measures
+Insert 1,000 records	Basic insertion performance
+Insert 10,000 records	Larger insertion workload
+Search 1,000 keys	Indexed-search performance
+Search existing key	Successful lookup
+Search missing key	Unsuccessful lookup
+Sequential table scan	Full-scan performance
+Update workload	Modification performance
+Delete workload	Deletion performance
+Restart workload	Database opening and recovery
+Record:
+- Execution time.
+- Number of records.
+- Page accesses.
+- Disk reads.
+- Disk writes.
+- Memory usage.
+These measurements should be used to understand MiniDB's performance rather than make unsupported claims that it competes with mature databases.
+22. Recommended additional features
+The five-day roadmap covers the essential engineering components.
+
+The following features would make the project substantially more complete.
+22.1 Data types
+Initial types:
+INT
+TEXT
+
+Later types:
+FLOAT
+DOUBLE
+BOOLEAN
+VARCHAR(n)
+
+22.2 Constraints
+Potential additions:
+PRIMARY KEY
+NOT NULL
+UNIQUE
+DEFAULT
+
+22.3 More SQL functionality
+Potential additions:
+ORDER BY
+LIMIT
+COUNT
+SUM
+AVG
+MIN
+MAX
+
+22.4 Table management
+Potential additions:
+DROP TABLE
+ALTER TABLE
+
+22.5 Query optimization
+Once the basic execution engine works, introduce simple query planning.
+
+For example:
+SELECT * FROM students WHERE id = 5;
+
+The engine should eventually recognize that an index can be used instead of scanning every record.
+22.6 Database inspection utilities
+Useful administrative commands:
+.pageinfo
+.tables
+.schema students
+.stats
+
+These would help understand the internal state of MiniDB during development.
+Part VIII — Testing and Quality Assurance
+23. Testing strategy
+MiniDB should use several levels of testing.
+23.1 Unit testing
+Each component should be tested independently.
+Component	Important tests
+Database	Create, open, close
+Pager	Read, write, allocate
+Slotted page	Insert, retrieve, delete, reuse
+B+ Tree	Search, insert, split, delete
+Tokenizer	Keywords, identifiers, strings, numbers
+Parser	Valid and invalid SQL statements
+Catalog	Create, lookup, duplicate rejection, persistence
+Execution	Statement execution and error handling
+Buffer pool	Fetch, pin, unpin, eviction
+Transaction	Commit, rollback
+WAL	Append, flush, replay
+23.2 Integration testing
+Integration testing should verify that different subsystems cooperate correctly.
+
+For example:
+Tokenizer
+    |
+    v
+Parser
+    |
+    v
+Execution
+    |
+    v
+Catalog
+    |
+    v
+B+ Tree
+    |
+    v
+Slotted Page
+    |
+    v
+Pager
+
+23.3 Persistence testing
+One of the most important database properties is persistence.
+
+A test should never rely solely on the fact that an operation returned success.
+
+The database must be closed and reopened before verifying stored data.
+23.4 Error testing
+The database should handle invalid input safely.
+
+Examples:
+INSERT INTO nonexistent VALUES (1);
+
+SELECT * FROM nonexistent;
+
+CREATE TABLE students (id INT);
+CREATE TABLE students (id INT);
+
+INSERT INTO students VALUES ('wrong type');
+
+Other cases include:
+- Invalid SQL syntax.
+- Empty statements.
+- Overly large records.
+- Missing values.
+- Invalid page identifiers.
+- Corrupt database headers.
+- Invalid record references.
+23.5 Memory testing
+Because MiniDB is written in C, memory correctness is extremely important.
+
+Recommended tools:
+
+AddressSanitizer
+
+Detects errors including:
+- Heap-buffer overflows.
+- Stack-buffer overflows.
+- Use-after-free.
+- Double-free.
+UndefinedBehaviorSanitizer
+
+Detects several classes of undefined behavior.
+
+Valgrind
+
+Can help detect:
+- Memory leaks.
+- Invalid memory accesses.
+- Uninitialized values.
+A separate development build can use:
+CFLAGS = -Wall -Wextra -Werror -std=c11 -g \
+         -fsanitize=address,undefined \
+         -fno-omit-frame-pointer
+
+Sanitizer builds should be run separately from release builds.
+Part IX — Git and Project Management
+24. Repository structure and development branches
+The project repository is:
+
+https://github.com/SwapnilGanguly/MiniDB
+
+We have already been using progressive GitHub pushes as part of the development process.
+
+The Day 3 multi-table work was performed on:
+day3-multi-table-support
+
+A useful branch structure would be:
+main
+ |
+ +-- day1-storage-engine
+ |
+ +-- day2-btree
+ |
+ +-- day3-sql-engine
+ |
+ +-- day3-multi-table-support
+ |
+ +-- day4-buffer-pool
+ |
+ +-- day4-transactions
+ |
+ +-- day5-wal-recovery
+
+This is a proposed organization; the exact existing branches should be checked before creating new ones.
+24.1 Branching strategy
+The main branch should contain working, tested milestones.
+
+Development should take place on feature branches.
+
+After successful tests:
+1. Commit the changes.
+2. Push the feature branch.
+3. Review the diff.
+4. Merge into main.
+5. Tag the milestone if appropriate.
+24.2 Suggested commit messages
+Initialize MiniDB project structure
+
+Implement database file management
+
+Add pager and page allocation
+
+Implement slotted page storage
+
+Add B+ Tree node architecture
+
+Implement B+ Tree serialization
+
+Add SQL tokenizer
+
+Implement SQL parser
+
+Add multi-table catalog support
+
+Implement SQL CREATE TABLE execution
+
+Implement INSERT and SELECT execution
+
+Add buffer pool management
+
+Introduce transaction management
+
+Implement write-ahead logging
+
+Add crash recovery
+
+24.3 Recommended milestone tags
+v0.1-storage-engine
+v0.2-btree
+v0.3-sql-engine
+v0.4-transactions
+v1.0-minidb
+
+The final version should only be tagged after all declared features have passed their relevant tests.
+Part X — Project Risks and Architectural Decisions
+25. Major risks to address
+Risk 1: Database page-size violations
+The recorded B+ Tree output showed:
+BTreeLeafNode size: 4908 bytes
+Database page size: 4096 bytes
+
+This needs to be investigated.
+
+A disk page must have a well-defined maximum size.
+
+The in-memory representation and disk representation should be treated separately.
+Risk 2: Persisting raw C structures
+Writing raw C structures directly to disk creates portability and compatibility problems.
+
+The database should use explicit serialization.
+Risk 3: Record and index inconsistency
+Consider this operation:
+1. Insert record.
+2. Update B+ Tree.
+3. Write page.
+4. Program crashes.
+If the operations are not coordinated correctly, the index may refer to a nonexistent record.
+
+This is why transaction management and WAL are important.
+Risk 4: Page fragmentation
+Inserting and deleting variable-length records can fragment slotted pages.
+
+The project will eventually need a strategy for reclaiming space.
+Risk 5: Incorrect record references
+A page ID and slot ID can become invalid when slots are reused or pages are reorganized.
+
+A more robust record identifier may require generation numbers or additional validation.
+Risk 6: Incomplete SQL validation
+The tokenizer and parser should not allow malformed or unsupported statements to reach the execution engine.
+Risk 7: Concurrency complexity
+Concurrency control should not be introduced before single-threaded storage and execution behavior are reliable.
+26. Recommended architecture decisions
+The following decisions will make future development easier.
+Area	Recommended design
+Page size	Fixed 4096 bytes
+Persistent references	Page IDs and slot IDs
+On-disk data	Explicit serialization
+Indexing	B+ Tree
+Record storage	Slotted pages
+Metadata	Persistent catalog
+SQL processing	Tokenizer → Parser → Execution
+Memory management	Buffer pool
+Replacement policy	LRU initially
+Transaction model	Single-writer initially
+Logging	Write-Ahead Log
+Build system	Make
+Language	C11
+Testing	Unit, integration, persistence, recovery
+These are recommended design choices, not a claim that every one has already been implemented.
+27. Suggested final source-code organization
+As the project grows, I recommend organizing it into logical modules.
+MiniDB/
+|
++-- include/
+|   |
+|   +-- common.h
+|   +-- database.h
+|   +-- pager.h
+|   +-- slotted_page.h
+|   +-- btree.h
+|   +-- catalog.h
+|   +-- tokenizer.h
+|   +-- parser.h
+|   +-- execution.h
+|   +-- buffer_pool.h
+|   +-- transaction.h
+|   +-- wal.h
+|
++-- src/
+|   |
+|   +-- main.c
+|   +-- database.c
+|   +-- pager.c
+|   +-- slotted_page.c
+|   +-- btree.c
+|   +-- catalog.c
+|   +-- tokenizer.c
+|   +-- parser.c
+|   +-- execution.c
+|   +-- buffer_pool.c
+|   +-- transaction.c
+|   +-- wal.c
+|
++-- tests/
+|   |
+|   +-- test_database.c
+|   +-- test_pager.c
+|   +-- test_slotted_page.c
+|   +-- test_btree.c
+|   +-- test_tokenizer.c
+|   +-- test_parser.c
+|   +-- test_catalog.c
+|   +-- test_execution.c
+|   +-- test_buffer_pool.c
+|   +-- test_transaction.c
+|   +-- test_wal.c
+|   +-- test_integration.c
+|
++-- data/
+|
++-- build/
+|
++-- docs/
+|   |
+|   +-- architecture.md
+|   +-- storage_engine.md
+|   +-- btree.md
+|   +-- sql_engine.md
+|   +-- transactions.md
+|   +-- recovery.md
+|
++-- Makefile
++-- README.md
++-- .gitignore
++-- LICENSE
+
+This is the recommended future organization. It does not mean every listed file needs to be created immediately.
+Part XI — Immediate Execution Checklist
+28. What we should do next, in order
+The following is the actual recommended continuation of development.
+Priority	Task	Expected outcome
+P0	Inspect current Day 3 files	Understand the existing implementation
+P0	Verify database and catalog persistence	Tables survive reopening
+P0	Resolve B+ Tree page-size issue	Valid persistent node layouts
+P0	Verify B+ Tree search and insertion	Functional indexing
+P1	Finalize table schema serialization	Persistent schemas
+P1	Implement SQL INSERT	Store records through SQL
+P1	Implement SQL SELECT	Retrieve records through SQL
+P1	Test multiple independent tables	Correct table isolation
+P1	Implement WHERE conditions	Conditional retrieval
+P2	Implement UPDATE	Persistent record modification
+P2	Implement DELETE	Persistent record deletion
+P2	Complete integration testing	End-to-end SQL functionality
+P3	Implement buffer pool	In-memory page management
+P3	Implement transactions	Commit and rollback
+P3	Implement concurrency control	Controlled simultaneous access
+P4	Implement WAL	Durable operation logging
+P4	Implement crash recovery	Database recovery after failures
+P4	Run benchmarks	Performance measurements
+P4	Final documentation	Complete GitHub project
+29. Definition of completion for each milestone
+To avoid prematurely marking features as finished, we should define completion criteria.
+
+Storage Engine — Complete when:
+- Database files can be created and reopened.
+- Pages can be allocated, read, and written.
+- Records can be inserted, read, and deleted.
+- Deleted slots can be reused safely.
+- Persistence tests pass.
+B+ Tree — Complete when:
+- Searching works.
+- Insertion works.
+- Leaf splitting works.
+- Internal-node splitting works.
+- Root changes work.
+- Deletion works.
+- Persistent serialization works.
+- Multiple trees remain isolated.
+- All nodes respect their defined disk-page format.
+SQL Engine — Complete when:
+- Tokenization works.
+- Parsing works.
+- CREATE TABLE works.
+- INSERT works.
+- SELECT works.
+- UPDATE works.
+- DELETE works.
+- Multiple tables work.
+- Data survives reopening.
+- Invalid queries produce understandable errors.
+Buffer Pool — Complete when:
+- Pages can be fetched.
+- Pages can be pinned and unpinned.
+- Dirty pages are tracked.
+- Eviction works.
+- Data is correctly persisted.
+Transactions — Complete when:
+- BEGIN works.
+- COMMIT works.
+- ROLLBACK works.
+- Transaction failures are handled.
+- The implemented isolation guarantees are tested and documented.
+Recovery — Complete when:
+- WAL records are generated.
+- Write-ahead ordering is enforced.
+- Committed changes can be recovered.
+- Incomplete transactions can be handled according to the recovery design.
+- Crash-recovery tests pass.
+Part XII — Final Vision
+30. What MiniDB should look like when finished
+The final user experience should be similar to a small database command-line client.
+
+For example:
+========================================
+              MiniDB
+       A Database Built from C
+========================================
+
+Opening database: minidb.db
+
+Database opened successfully.
+
+minidb>
+
+The user should then be able to interact with the database.
+Example 1: Create a table
+minidb> CREATE TABLE students (
+            id INT,
+            name TEXT,
+            age INT
+        );
+
+Table created successfully.
+
+Example 2: Insert records
+minidb> INSERT INTO students
+        VALUES (1, 'Swapnil', 24);
+
+1 record inserted.
+
+minidb> INSERT INTO students
+        VALUES (2, 'Rahul', 23);
+
+1 record inserted.
+
+Example 3: Retrieve records
+minidb> SELECT * FROM students;
+
++----+---------+-----+
+| id | name    | age |
++----+---------+-----+
+| 1  | Swapnil | 24  |
+| 2  | Rahul   | 23  |
++----+---------+-----+
+
+2 rows returned.
+
+Example 4: Update records
+minidb> UPDATE students
+        SET age = 25
+        WHERE id = 1;
+
+1 record updated.
+
+Example 5: Delete records
+minidb> DELETE FROM students
+        WHERE id = 2;
+
+1 record deleted.
+
+Example 6: Multiple tables
+minidb> CREATE TABLE employees (
+            id INT,
+            name TEXT,
+            salary INT
+        );
+
+Table created successfully.
+
+Both tables should have independent metadata, record storage, and indexes.
+Example 7: Transactions
+minidb> BEGIN;
+
+Transaction started.
+
+minidb> INSERT INTO students
+        VALUES (3, 'Amit', 22);
+
+1 record inserted.
+
+minidb> COMMIT;
+
+Transaction committed.
+
+Example 8: Restart persistence
+Closing MiniDB...
+
+Database closed.
+
+Later:
+Opening database: minidb.db
+
+Database opened successfully.
+
+minidb> SELECT * FROM students;
+
+Previously committed records retrieved successfully.
+
+This is the overall experience we are working toward.
+Part XIII — Project Summary and Current Position
+31. What we have achieved
+We have progressed from an empty C project to an initial database implementation with a substantial part of the foundational architecture in place.
+
+The major achievements are:
+1. Established the C11 project structure and Makefile.
+2. Implemented initial database file management.
+3. Created the database header format.
+4. Implemented the pager and page allocation.
+5. Implemented slotted-page record storage.
+6. Tested record retrieval, deletion, and slot reuse.
+7. Introduced B+ Tree structures.
+8. Implemented and tested initial B+ Tree serialization functionality.
+9. Verified independent B+ Tree contexts.
+10. Implemented SQL tokenization.
+11. Implemented initial SQL parsing.
+12. Implemented catalog management.
+13. Introduced independent table metadata and B+ Tree roots.
+14. Tested catalog persistence and duplicate table rejection.
+15. Introduced the SQL execution layer.
+16. Tested initial CREATE TABLE execution.
+32. Where we are currently
+Current development phase: Day 3 — SQL Engine and Multi-table Support.
+
+The storage foundation exists, the initial indexing and metadata architecture exists, and the SQL processing pipeline has been started.
+
+The most important remaining work is connecting all these components into a complete record-level SQL execution pipeline.
+
+Our next major demonstration should be:
+CREATE TABLE students (id INT, name TEXT);
+
+INSERT INTO students VALUES (1, 'Swapnil');
+
+SELECT * FROM students;
+
+Then restart MiniDB and execute SELECT again.
+
+Once this works reliably, proceed with UPDATE, DELETE, and conditional queries.
+
+Only after that should we move into the buffer pool and transaction implementation.
+33. The guiding principle for the remaining development
+We should follow one rule throughout the project:
+
+Every major feature must work independently, integrate with the existing architecture, and pass persistence tests before being considered complete.
+
+We should also maintain the following development approach:
+- Work incrementally.
+- Understand each data structure before implementing it.
+- Keep source files modular.
+- Test every component.
+- Explain memory layouts and serialization carefully.
+- Analyze time and space complexity.
+- Commit completed milestones to GitHub.
+- Avoid introducing unnecessary complexity before the underlying functionality is stable.
+The objective is not merely to make SQL commands print successful messages. The objective is to build a database engine in which those commands genuinely manipulate persistent data through our own storage and indexing implementations.
+Final project status
+Metric	Current position
+Project	MiniDB
+Language	C
+Standard	C11
+Architecture	Modular, layered database engine
+Storage engine	Initial implementation
+Slotted pages	Implemented and tested
+B+ Tree	Initial architecture and tests
+SQL tokenizer	Implemented
+SQL parser	Initial implementation
+Catalog	Implemented and tested
+Multi-table metadata	Initial implementation
+SQL execution	Initial implementation
+Buffer pool	Not started
+Transactions	Not started
+Concurrency control	Not started
+WAL	Not started
+Crash recovery	Not started
+Current milestone	Day 3
+Next major target	Persistent SQL INSERT and SELECT
+The next logical development checkpoint is to complete and verify the Day 3 end-to-end SQL execution path before starting Day 4.
