@@ -1101,9 +1101,9 @@ static int execute_delete(
  * TRANSACTIONS
  * ============================================================ */
 
-static int rollback_failed(void) {
+static int disk_error(void) {
     return execution_error(
-        "A rollback failed. Close and reopen the database."
+        "A disk error occurred. Close and reopen the database."
     );
 }
 
@@ -1132,7 +1132,7 @@ static int execute_transaction_control(Database *db, StatementType type) {
         : transaction_rollback(db);
 
     if (transaction_state(db) == TRANSACTION_FAILED) {
-        return rollback_failed();
+        return disk_error();
     }
 
     if (result != 0) {
@@ -1193,12 +1193,12 @@ static int run_modifying_statement(
         if (run_statement(db, statement) != 0) {
             return transaction_rollback(db) == 0
                 ? -1
-                : rollback_failed();
+                : disk_error();
         }
 
         if (transaction_commit(db) != 0) {
             return transaction_state(db) == TRANSACTION_FAILED
-                ? rollback_failed()
+                ? disk_error()
                 : execution_error(
                       "Could not write to disk; "
                       "the statement was rolled back.");
@@ -1221,7 +1221,7 @@ static int run_modifying_statement(
 
     if (result != 0 && transaction_is_active(db) &&
         transaction_rollback_statement(db) != 0) {
-        return rollback_failed();
+        return disk_error();
     }
 
     return result;
@@ -1236,7 +1236,7 @@ int execute_statement(
     }
 
     if (transaction_state(db) == TRANSACTION_FAILED) {
-        return rollback_failed();
+        return disk_error();
     }
 
     switch (statement->type) {

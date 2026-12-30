@@ -9,6 +9,7 @@
 #include "btree.h"
 #include "catalog.h"
 #include "database.h"
+#include "disk.h"
 #include "execution.h"
 #include "parser.h"
 #include "tokenizer.h"
@@ -410,6 +411,9 @@ static void test_random_operations(void) {
 }
 
 int main(void) {
+    /* Many commits; surviving a power failure is not tested here. */
+    disk_set_observer(disk_skip_syncs, NULL);
+
     remove(TEST_DB);
     CHECK(database_create(&db, TEST_DB) == 0);
 

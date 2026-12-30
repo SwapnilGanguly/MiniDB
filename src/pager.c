@@ -1,8 +1,12 @@
+/* For fileno(). */
+#define _DEFAULT_SOURCE
+
 #include "pager.h"
 #include "common.h"
+#include "disk.h"
 
 #include <stdint.h>
-#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 /*
@@ -31,37 +35,18 @@ static uint32_t read_uint32(const unsigned char *buffer) {
  * FILE ACCESS
  *
  * Only the buffer pool and page allocation use these functions.
- * The context is the FILE, which outlives the buffer pool.
  * ============================================================ */
 
-static int seek_to_page(FILE *file, uint32_t page_id) {
-    uint64_t offset = (uint64_t)page_id * MINIDB_PAGE_SIZE;
-
-    if (offset > LONG_MAX) {
-        fprintf(stderr, "Database file is too large.\n");
-        return -1;
-    }
-
-    if (fseek(file, (long)offset, SEEK_SET) != 0) {
-        perror("Page seek failed");
-        return -1;
-    }
-
-    return 0;
-}
-
-static int file_read_page(
+static int store_read_page(
     void *context,
     uint32_t page_id,
     unsigned char *data
 ) {
-    FILE *file = context;
+    const PageStore *store = context;
 
-    if (seek_to_page(file, page_id) != 0) {
-        return -1;
-    }
-
-    if (fread(data, 1, MINIDB_PAGE_SIZE, file) != MINIDB_PAGE_SIZE) {
+    if (disk_read(
+            store->fd, (uint64_t)page_id * MINIDB_PAGE_SIZE,
+            data, MINIDB_PAGE_SIZE) != 0) {
         fprintf(stderr, "Page read failed: %u\n", page_id);
         return -1;
     }
@@ -69,23 +54,23 @@ static int file_read_page(
     return 0;
 }
 
-static int file_write_page(
+static int store_write_page(
     void *context,
     uint32_t page_id,
     const unsigned char *data
 ) {
-    FILE *file = context;
+    const PageStore *store = context;
 
-    if (seek_to_page(file, page_id) != 0) {
+    /* The write-ahead rule: the log comes first. */
+    if (store->before_write_back != NULL &&
+        store->before_write_back(store->context, page_id) != 0) {
         return -1;
     }
 
-    if (fwrite(data, 1, MINIDB_PAGE_SIZE, file) != MINIDB_PAGE_SIZE) {
-        perror("Page write failed");
-        return -1;
-    }
-
-    return 0;
+    return disk_write(
+        store->fd, (uint64_t)page_id * MINIDB_PAGE_SIZE,
+        data, MINIDB_PAGE_SIZE
+    );
 }
 
 /* ============================================================
@@ -97,12 +82,22 @@ int pager_set_pool_size(Pager *pager, size_t frame_count) {
         return -1;
     }
 
+    if (pager->store == NULL) {
+        pager->store = calloc(1, sizeof(*pager->store));
+
+        if (pager->store == NULL) {
+            return -1;
+        }
+
+        pager->store->fd = fileno(pager->file);
+    }
+
     if (pager->pool != NULL && pager_flush(pager) != 0) {
         return -1;
     }
 
     BufferPool *pool = buffer_pool_create(
-        frame_count, file_read_page, file_write_page, pager->file
+        frame_count, store_read_page, store_write_page, pager->store
     );
 
     if (pool == NULL) {
@@ -115,18 +110,19 @@ int pager_set_pool_size(Pager *pager, size_t frame_count) {
     return 0;
 }
 
+void pager_destroy_pool(Pager *pager) {
+    buffer_pool_destroy(pager->pool);
+    free(pager->store);
+    pager->pool = NULL;
+    pager->store = NULL;
+}
+
 int pager_flush(Pager *pager) {
-    if (pager == NULL || pager->file == NULL ||
-        buffer_pool_flush(pager->pool) != 0) {
+    if (pager == NULL || pager->file == NULL) {
         return -1;
     }
 
-    if (fflush(pager->file) != 0) {
-        perror("Database flush failed");
-        return -1;
-    }
-
-    return 0;
+    return buffer_pool_flush(pager->pool);
 }
 
 /*
@@ -312,7 +308,8 @@ static int reuse_free_page(Pager *pager, uint32_t *page_id) {
  */
 int pager_allocate_page(Pager *pager, uint32_t *page_id) {
 
-    if (pager == NULL || pager->file == NULL || page_id == NULL) {
+    if (pager == NULL || pager->file == NULL ||
+        pager->store == NULL || page_id == NULL) {
         return -1;
     }
 
@@ -335,7 +332,10 @@ int pager_allocate_page(Pager *pager, uint32_t *page_id) {
      */
     const unsigned char new_page[MINIDB_PAGE_SIZE] = {0};
 
-    if (file_write_page(pager->file, new_page_id, new_page) != 0) {
+    if (disk_write(
+            pager->store->fd,
+            (uint64_t)new_page_id * MINIDB_PAGE_SIZE,
+            new_page, MINIDB_PAGE_SIZE) != 0) {
         return -1;
     }
 

@@ -3,8 +3,10 @@
 
 #include "database.h"
 #include "common.h"
+#include "disk.h"
 #include "lock.h"
 #include "transaction.h"
+#include "wal.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -56,31 +58,83 @@ static int lock_file(FILE *file) {
 }
 
 /*
- * Creates the buffer pool, transaction manager and lock for a database
- * whose file is open.
+ * Releases everything that belongs to an open database. The log is
+ * deleted only if nothing in it is needed any more.
  */
-static int start_services(Database *db) {
-    db->pager.pool = NULL;
-    db->pager.before_change = NULL;
-    db->pager.before_change_context = NULL;
-    db->transactions = NULL;
+static int release(Database *db, int delete_wal) {
+    int result = 0;
+
+    transaction_manager_destroy(db);
+    pager_destroy_pool(&db->pager);
+    lock_destroy(db->lock);
+    wal_close(db->wal, delete_wal);
+
+    if (fclose(db->pager.file) != 0) {
+        perror("Failed to close database");
+        result = -1;
+    }
+
     db->lock = NULL;
+    db->wal = NULL;
+    db->pager.file = NULL;
+
+    return result;
+}
+
+/*
+ * Reports why a database cannot be used and closes it again.
+ * The message may be NULL if the reason has been reported already.
+ */
+static int open_failed(Database *db, const char *message) {
+    if (message != NULL) {
+        fprintf(stderr, "%s\n", message);
+    }
+
+    release(db, 0);
+
+    return -1;
+}
+
+/*
+ * Creates the log, buffer pool, transaction manager and lock for a
+ * database whose file is open.
+ */
+static int start_services(
+    Database *db,
+    const char *filename,
+    uint64_t database_id
+) {
+    db->wal = wal_open(filename, database_id);
+
+    if (db->wal == NULL) {
+        return open_failed(db, "Could not create the write-ahead log");
+    }
 
     if (pager_set_pool_size(
             &db->pager, BUFFER_POOL_DEFAULT_FRAMES) != 0 ||
         transaction_manager_create(db) != 0 ||
         (db->lock = lock_create()) == NULL) {
-
-        fprintf(stderr, "Not enough memory to open the database\n");
-
-        transaction_manager_destroy(db);
-        buffer_pool_destroy(db->pager.pool);
-        db->pager.pool = NULL;
-
-        return -1;
+        return open_failed(db, "Not enough memory to open the database");
     }
 
     return 0;
+}
+
+/*
+ * A random number that ties a log file to its database.
+ */
+static int generate_database_id(uint64_t *database_id) {
+    FILE *file = fopen("/dev/urandom", "rb");
+
+    if (file == NULL) {
+        return -1;
+    }
+
+    size_t count = fread(database_id, sizeof(*database_id), 1, file);
+
+    fclose(file);
+
+    return count == 1 ? 0 : -1;
 }
 
 /*
@@ -91,6 +145,8 @@ int database_create(Database *db, const char *filename) {
     if (db == NULL || filename == NULL) {
         return -1;
     }
+
+    memset(db, 0, sizeof(*db));
 
     /*
      * The x flag prevents accidentally overwriting
@@ -103,14 +159,28 @@ int database_create(Database *db, const char *filename) {
         return -1;
     }
 
-    if (lock_file(db->pager.file) != 0) {
-        fclose(db->pager.file);
-        db->pager.file = NULL;
+    uint64_t database_id;
+
+    if (lock_file(db->pager.file) != 0 ||
+        generate_database_id(&database_id) != 0) {
+        return open_failed(db, "Could not initialize the database");
+    }
+
+    db->pager.page_count = 1;
+
+    /*
+     * This also erases a log left behind by a deleted database of the
+     * same name, which must happen before the header makes the new file
+     * a valid database.
+     */
+    if (start_services(db, filename, database_id) != 0) {
+        remove(filename);
         return -1;
     }
 
     /*
-     * Initialize the database header page.
+     * Initialize the database header page. All other fields are zero:
+     * there is no tree, no catalog and no free page yet.
      */
     unsigned char header[MINIDB_PAGE_SIZE] = {0};
 
@@ -118,61 +188,23 @@ int database_create(Database *db, const char *filename) {
            MINIDB_MAGIC,
            MINIDB_MAGIC_SIZE);
 
-    write_uint32(header + HEADER_VERSION_OFFSET,
-                 MINIDB_VERSION);
-
-    write_uint32(header + HEADER_PAGE_SIZE_OFFSET,
-                 MINIDB_PAGE_SIZE);
-
+    write_uint32(header + HEADER_VERSION_OFFSET, MINIDB_VERSION);
+    write_uint32(header + HEADER_PAGE_SIZE_OFFSET, MINIDB_PAGE_SIZE);
     write_uint32(header + HEADER_PAGE_COUNT_OFFSET, 1);
+    write_uint32(header + HEADER_DATABASE_ID_OFFSET,
+                 (uint32_t)database_id);
+    write_uint32(header + HEADER_DATABASE_ID_OFFSET + 4,
+                 (uint32_t)(database_id >> 32));
 
-    write_uint32(header + HEADER_ROOT_PAGE_ID_OFFSET, 0);
+    int fd = fileno(db->pager.file);
 
-    /* Catalog is initially empty. */
-    write_uint32(
-        header + HEADER_CATALOG_ROOT_PAGE_ID_OFFSET,
-        0
-    );
+    if (disk_write(fd, 0, header, sizeof(header)) != 0 ||
+        disk_sync(fd) != 0 ||
+        disk_sync_directory_of(filename) != 0) {
 
-    /*
-     * Write the complete header page to disk.
-     */
-    if (fwrite(header, 1, MINIDB_PAGE_SIZE, db->pager.file)
-        != MINIDB_PAGE_SIZE) {
-
-        perror("Failed to write database header");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
+        release(db, 1);
         remove(filename);
-
-        return -1;
-    }
-
-    if (fflush(db->pager.file) != 0) {
-
-        perror("Failed to flush database header");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        remove(filename);
-
-        return -1;
-    }
-
-    db->pager.page_count = 1;
-    db->pager.free_list_page_id = 0;
-    db->root_page_id = 0;
-    db->catalog_root_page_id = 0;
-
-    if (start_services(db) != 0) {
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        remove(filename);
+        fprintf(stderr, "Failed to write database header\n");
 
         return -1;
     }
@@ -189,6 +221,8 @@ int database_open(Database *db, const char *filename) {
         return -1;
     }
 
+    memset(db, 0, sizeof(*db));
+
     db->pager.file = fopen(filename, "rb+");
 
     if (db->pager.file == NULL) {
@@ -197,187 +231,98 @@ int database_open(Database *db, const char *filename) {
     }
 
     if (lock_file(db->pager.file) != 0) {
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-        return -1;
+        return open_failed(db, NULL);
     }
 
+    int fd = fileno(db->pager.file);
     unsigned char header[MINIDB_PAGE_SIZE];
 
-    /*
-     * Read the database header.
-     */
-    if (fread(header, 1, MINIDB_PAGE_SIZE, db->pager.file)
-        != MINIDB_PAGE_SIZE) {
-
-        fprintf(stderr, "Invalid database file: incomplete header\n");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        return -1;
+    if (disk_read(fd, 0, header, sizeof(header)) != 0) {
+        return open_failed(
+            db, "Invalid database file: incomplete header");
     }
 
     /*
-     * Validate the magic number.
+     * Check the fields that never change. The others cannot be trusted
+     * before recovery.
      */
     if (memcmp(header + HEADER_MAGIC_OFFSET,
                MINIDB_MAGIC,
                MINIDB_MAGIC_SIZE) != 0) {
-
-        fprintf(stderr, "Invalid database: incorrect magic number\n");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        return -1;
+        return open_failed(db, "Invalid database: incorrect magic number");
     }
 
-    /*
-     * Validate database version.
-     */
-    uint32_t version =
-        read_uint32(header + HEADER_VERSION_OFFSET);
-
-    if (version != MINIDB_VERSION) {
-
-        fprintf(stderr, "Unsupported database version\n");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        return -1;
+    if (read_uint32(header + HEADER_VERSION_OFFSET) != MINIDB_VERSION) {
+        return open_failed(db, "Unsupported database version");
     }
 
-    /*
-     * Validate page size.
-     */
-    uint32_t page_size =
-        read_uint32(header + HEADER_PAGE_SIZE_OFFSET);
-
-    if (page_size != MINIDB_PAGE_SIZE) {
-
-        fprintf(stderr, "Invalid database page size\n");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        return -1;
+    if (read_uint32(header + HEADER_PAGE_SIZE_OFFSET)
+        != MINIDB_PAGE_SIZE) {
+        return open_failed(db, "Invalid database page size");
     }
 
-    /*
-     * Retrieve page count.
-     */
+    uint64_t database_id =
+        read_uint32(header + HEADER_DATABASE_ID_OFFSET) |
+        ((uint64_t)read_uint32(header + HEADER_DATABASE_ID_OFFSET + 4)
+         << 32);
+
+    if (recovery_run(fd, filename, database_id, &db->recovery) != 0) {
+        return open_failed(db, NULL);
+    }
+
+    /* Recovery may have replaced the header. */
+    if (disk_read(fd, 0, header, sizeof(header)) != 0) {
+        return open_failed(db, "Failed to read database header");
+    }
+
     db->pager.page_count =
         read_uint32(header + HEADER_PAGE_COUNT_OFFSET);
 
     if (db->pager.page_count == 0) {
-
-        fprintf(stderr, "Invalid database page count\n");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        return -1;
+        return open_failed(db, "Invalid database page count");
     }
 
     /*
-     * Retrieve the B+ Tree root page ID.
-     *
-     * Page ID 0 is reserved for the database header,
-     * so 0 represents an empty tree.
+     * Page ID 0 is the database header, so 0 means "none" for each of
+     * the following references. Files written before the free list
+     * existed contain 0 there.
      */
     db->root_page_id =
         read_uint32(header + HEADER_ROOT_PAGE_ID_OFFSET);
 
-    /*
-     * Validate the B+ Tree root page ID.
-     */
-    if (db->root_page_id != 0 &&
-        db->root_page_id >= db->pager.page_count) {
-
-        fprintf(stderr, "Invalid B+ Tree root page ID\n");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        return -1;
+    if (db->root_page_id >= db->pager.page_count) {
+        return open_failed(db, "Invalid B+ Tree root page ID");
     }
 
-    /*
-     * Retrieve the catalog root page ID.
-     */
     db->catalog_root_page_id =
         read_uint32(header + HEADER_CATALOG_ROOT_PAGE_ID_OFFSET);
 
-    /*
-     * Validate the catalog root page ID.
-     */
-    if (db->catalog_root_page_id != 0 &&
-        db->catalog_root_page_id >= db->pager.page_count) {
-
-        fprintf(stderr, "Invalid catalog root page ID\n");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        return -1;
+    if (db->catalog_root_page_id >= db->pager.page_count) {
+        return open_failed(db, "Invalid catalog root page ID");
     }
 
-    /*
-     * Retrieve the free-page list. Files written before the list
-     * existed contain 0 here, which means "empty".
-     */
     db->pager.free_list_page_id =
         read_uint32(header + HEADER_FREE_LIST_PAGE_ID_OFFSET);
 
     if (db->pager.free_list_page_id >= db->pager.page_count) {
-
-        fprintf(stderr, "Invalid free list page ID\n");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        return -1;
+        return open_failed(db, "Invalid free list page ID");
     }
 
     /*
      * Verify that the file contains every page counted in the header.
      * Extra pages can follow if the program stopped while adding a page.
      */
-    if (fseek(db->pager.file, 0, SEEK_END) != 0) {
+    uint64_t file_size;
 
-        perror("Failed to inspect database file");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        return -1;
+    if (disk_file_size(fd, &file_size) != 0) {
+        return open_failed(db, "Failed to inspect database file");
     }
 
-    long file_size = ftell(db->pager.file);
-
-    if (file_size < 0 ||
-        (uint64_t)file_size <
-        (uint64_t)db->pager.page_count * MINIDB_PAGE_SIZE) {
-
-        fprintf(stderr, "Database file is truncated\n");
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        return -1;
+    if (file_size < (uint64_t)db->pager.page_count * MINIDB_PAGE_SIZE) {
+        return open_failed(db, "Database file is truncated");
     }
 
-    if (start_services(db) != 0) {
-
-        fclose(db->pager.file);
-        db->pager.file = NULL;
-
-        return -1;
-    }
-
-    return 0;
+    return start_services(db, filename, database_id);
 }
 
 /*
@@ -396,25 +341,21 @@ int database_close(Database *db) {
         result = -1;
     }
 
-    transaction_manager_destroy(db);
+    /*
+     * If the database file cannot be brought up to date, the log stays,
+     * and the next database_open() recovers from it.
+     */
+    int up_to_date = transaction_checkpoint(db) == 0;
 
-    if (pager_flush(&db->pager) != 0) {
-        result = -1;
-        fprintf(stderr, "Failed to write all changes to the database\n");
-    }
-
-    buffer_pool_destroy(db->pager.pool);
-    db->pager.pool = NULL;
-
-    lock_destroy(db->lock);
-    db->lock = NULL;
-
-    if (fclose(db->pager.file) != 0) {
-        perror("Failed to close database");
+    if (!up_to_date) {
+        fprintf(stderr, "The database file could not be updated. "
+                        "Recovery will run when it is opened again.\n");
         result = -1;
     }
 
-    db->pager.file = NULL;
+    if (release(db, up_to_date) != 0) {
+        result = -1;
+    }
 
     return result;
 }

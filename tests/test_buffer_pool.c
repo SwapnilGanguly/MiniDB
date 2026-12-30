@@ -9,6 +9,7 @@
 #include "btree.h"
 #include "buffer_pool.h"
 #include "database.h"
+#include "disk.h"
 #include "execution.h"
 #include "tokenizer.h"
 
@@ -270,13 +271,9 @@ static int count_rows(Database *db, const char *table) {
     return rows;
 }
 
-/*
- * Copy the database file as it is on disk right now and open the copy.
- * The original cannot be opened twice.
- */
-static void open_copy(Database *copy) {
-    FILE *source = fopen(TEST_DB, "rb");
-    FILE *target = fopen(COPY_DB, "wb");
+static void copy_file(const char *from, const char *to) {
+    FILE *source = fopen(from, "rb");
+    FILE *target = fopen(to, "wb");
     char buffer[4096];
     size_t length;
 
@@ -287,6 +284,15 @@ static void open_copy(Database *copy) {
     }
 
     CHECK(fclose(source) == 0 && fclose(target) == 0);
+}
+
+/*
+ * Copy the database and its log as they are on disk right now and open
+ * the copy. This is what a restart after a crash would find.
+ */
+static void open_copy(Database *copy) {
+    copy_file(TEST_DB, COPY_DB);
+    copy_file(TEST_DB "-wal", COPY_DB "-wal");
     CHECK(database_open(copy, COPY_DB) == 0);
 }
 
@@ -340,15 +346,15 @@ static void test_database_with_few_frames(void) {
     CHECK(stats.hits > before.hits);
 
     /*
-     * A finished statement must already be in the file: a copy of
-     * the file contains it although the database is still open.
+     * A finished statement must already be on disk: a copy of the
+     * files contains it although the database is still open.
      */
     Database other;
     open_copy(&other);
     CHECK(count_rows(&other, "t") == 1);
     CHECK(database_close(&other) == 0);
     CHECK(database_close(&db) == 0);
-    printf("PASS: Cached reads and per-statement flushing\n");
+    printf("PASS: Cached reads and per-statement durability\n");
 
     /* Uncounted pages at the end are accepted; missing ones are not. */
     FILE *file = fopen(TEST_DB, "ab");
@@ -374,6 +380,9 @@ static void test_database_with_few_frames(void) {
 }
 
 int main(void) {
+    /* Many commits; surviving a power failure is not tested here. */
+    disk_set_observer(disk_skip_syncs, NULL);
+
     test_caching_and_lru();
     test_pinning();
     test_dirty_pages();
