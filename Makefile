@@ -72,8 +72,19 @@ sanitize-threads:
 	$(MAKE) run-test_concurrency BUILD_DIR=build/tsan \
 		CFLAGS="$(CFLAGS) -fsanitize=thread"
 
+# Measure performance. Nothing else should be running at the same time.
+# The number of rounds can be changed: make bench ROUNDS=10
+ROUNDS = 5
+
+$(BUILD_DIR)/benchmark: bench/benchmark.c $(LIB_OBJECTS) $(HEADERS)
+	$(CC) $(CFLAGS) $< $(LIB_OBJECTS) -o $@
+
+bench: $(BUILD_DIR)/benchmark
+	@mkdir -p $(BUILD_DIR)/data
+	@cd $(BUILD_DIR) && ./benchmark $(ROUNDS)
+
 # Remove compiled files
 clean:
 	rm -rf $(BUILD_DIR)
 
-.PHONY: all run test sanitize sanitize-threads clean $(addprefix run-,$(TESTS))
+.PHONY: all run test bench sanitize sanitize-threads clean $(addprefix run-,$(TESTS))
