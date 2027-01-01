@@ -7,6 +7,7 @@
 
 #include "btree.h"
 #include "database.h"
+#include "disk.h"
 
 #define TEST_DB "data/btree_delete_test.db"
 
@@ -79,6 +80,9 @@ static void insert_all(BTree *tree) {
 }
 
 int main(void) {
+    /* Many commits; surviving a power failure is not tested here. */
+    disk_set_observer(disk_skip_syncs, NULL);
+
     Database db;
     BTree tree;
     uint32_t max_key;

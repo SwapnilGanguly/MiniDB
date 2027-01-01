@@ -1,4 +1,10 @@
+/* For fileno(). */
+#define _DEFAULT_SOURCE
+
 #include "transaction.h"
+
+#include "disk.h"
+#include "wal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +17,7 @@ typedef struct {
     uint32_t page_id;
     size_t next_in_bucket;
     unsigned char *data;
+    int logged; /* The image is durable in the write-ahead log */
 } PageImage;
 
 /*
@@ -36,6 +43,11 @@ typedef struct {
 struct TransactionManager {
     uint64_t id;
     TransactionState state;
+
+    Wal *wal;
+    int begin_logged; /* The log has a BEGIN record for this transaction */
+    uint64_t checkpoint_size;
+    int checkpoint_failed;
 
     UndoLog transaction;
     UndoLog statement;
@@ -136,10 +148,12 @@ static int undo_log_reserve(UndoLog *log, size_t count) {
 static void undo_log_add(
     UndoLog *log,
     uint32_t page_id,
-    unsigned char *data
+    unsigned char *data,
+    int logged
 ) {
     log->images[log->count].page_id = page_id;
     log->images[log->count].data = data;
+    log->images[log->count].logged = logged;
     link_image(log, log->count);
     log->count++;
 }
@@ -174,9 +188,166 @@ static int save_before_image(
     }
 
     memcpy(copy, data, MINIDB_PAGE_SIZE);
-    undo_log_add(log, page_id, copy);
+    undo_log_add(log, page_id, copy, 0);
 
     return 0;
+}
+
+/* ============================================================
+ * WRITE-AHEAD LOGGING
+ * ============================================================ */
+
+static int log_begin(TransactionManager *manager) {
+    if (!manager->begin_logged) {
+        if (wal_append(
+                manager->wal, WAL_BEGIN, manager->id, 0, NULL) != 0) {
+            return -1;
+        }
+
+        manager->begin_logged = 1;
+    }
+
+    return 0;
+}
+
+static PageImage *undo_log_find(UndoLog *log, uint32_t page_id) {
+    for (size_t i = log->capacity == 0
+             ? NO_IMAGE
+             : log->buckets[page_id % log->capacity];
+         i != NO_IMAGE;
+         i = log->images[i].next_in_bucket) {
+        if (log->images[i].page_id == page_id) {
+            return &log->images[i];
+        }
+    }
+
+    return NULL;
+}
+
+/*
+ * Log every before-image of the transaction that is not in the log yet.
+ *
+ * A statement's image is the page before the *transaction* only if the
+ * transaction has no older image of that page.
+ */
+static int log_before_images(TransactionManager *manager) {
+    UndoLog *logs[] = { &manager->transaction, &manager->statement };
+
+    if (log_begin(manager) != 0) {
+        return -1;
+    }
+
+    for (int pass = 0; pass < 2; pass++) {
+        /* First write the images; mark them once they are durable. */
+        for (int which = 0; which < 2; which++) {
+            UndoLog *log = logs[which];
+
+            for (size_t i = 0; i < log->count; i++) {
+                PageImage *image = &log->images[i];
+
+                if (image->logged ||
+                    (which == 1 &&
+                     undo_log_contains(logs[0], image->page_id))) {
+                    continue;
+                }
+
+                if (pass == 1) {
+                    image->logged = 1;
+                } else if (wal_append(
+                               manager->wal, WAL_PAGE_BEFORE, manager->id,
+                               image->page_id, image->data) != 0) {
+                    return -1;
+                }
+            }
+        }
+
+        if (pass == 0 && wal_sync(manager->wal) != 0) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * Called just before the buffer pool writes a modified page to the
+ * database file. If the page contains uncommitted changes, its old
+ * content must be durable in the log first.
+ *
+ * Logging all images at once means that a large transaction does not
+ * have to sync the log for every single page.
+ */
+static int log_before_write_back(void *context, uint32_t page_id) {
+    TransactionManager *manager = context;
+
+    if (manager->state == TRANSACTION_FAILED) {
+        return -1;
+    }
+
+    if (manager->state != TRANSACTION_ACTIVE) {
+        return 0;
+    }
+
+    PageImage *image = undo_log_find(&manager->transaction, page_id);
+
+    if (image == NULL) {
+        image = undo_log_find(&manager->statement, page_id);
+    }
+
+    /* Without an image, the page is unchanged or new. */
+    return image == NULL || image->logged
+        ? 0
+        : log_before_images(manager);
+}
+
+static int log_after_image(Database *db, uint32_t page_id) {
+    unsigned char page[MINIDB_PAGE_SIZE];
+
+    if (pager_read_page(&db->pager, page_id, page) != 0) {
+        return -1;
+    }
+
+    return wal_append(
+        db->transactions->wal, WAL_PAGE_AFTER,
+        db->transactions->id, page_id, page
+    );
+}
+
+/*
+ * Write all changes of the transaction and its COMMIT record.
+ */
+static int log_commit(Database *db) {
+    TransactionManager *manager = db->transactions;
+    UndoLog *log = &manager->transaction;
+
+    if (log_begin(manager) != 0) {
+        return -1;
+    }
+
+    for (size_t i = 0; i < log->count; i++) {
+        if (log_after_image(db, log->images[i].page_id) != 0) {
+            return -1;
+        }
+    }
+
+    for (uint32_t id = log->page_count; id < db->pager.page_count; id++) {
+        if (log_after_image(db, id) != 0) {
+            return -1;
+        }
+    }
+
+    return wal_append(manager->wal, WAL_COMMIT, manager->id, 0, NULL);
+}
+
+/*
+ * A failed checkpoint is not an error for the transaction: the log
+ * still has everything, and the next checkpoint tries again.
+ */
+static void checkpoint_if_due(Database *db) {
+    if (wal_size(db->transactions->wal) >=
+        db->transactions->checkpoint_size) {
+        transaction_checkpoint(db);
+    }
 }
 
 /*
@@ -224,9 +395,13 @@ int transaction_manager_create(Database *db) {
     }
 
     manager->state = TRANSACTION_NONE;
+    manager->wal = db->wal;
+    manager->checkpoint_size = TRANSACTION_CHECKPOINT_SIZE;
     db->transactions = manager;
     db->pager.before_change = save_before_image;
     db->pager.before_change_context = manager;
+    db->pager.store->before_write_back = log_before_write_back;
+    db->pager.store->context = manager;
 
     return 0;
 }
@@ -243,6 +418,8 @@ void transaction_manager_destroy(Database *db) {
     db->transactions = NULL;
     db->pager.before_change = NULL;
     db->pager.before_change_context = NULL;
+    db->pager.store->before_write_back = NULL;
+    db->pager.store->context = NULL;
 }
 
 /* ============================================================
@@ -276,6 +453,7 @@ int transaction_begin(Database *db) {
 
     manager->id++;
     manager->state = TRANSACTION_ACTIVE;
+    manager->begin_logged = 0;
     undo_log_start(&manager->transaction, db);
 
     return 0;
@@ -286,15 +464,62 @@ int transaction_commit(Database *db) {
         return -1;
     }
 
-    if (pager_flush(&db->pager) != 0) {
-        transaction_rollback(db);
+    TransactionManager *manager = db->transactions;
+
+    /* A transaction without changes needs no log records. */
+    if (manager->transaction.count > 0 ||
+        manager->transaction.page_count != db->pager.page_count) {
+
+        if (log_commit(db) != 0) {
+            transaction_rollback(db);
+            return -1;
+        }
+
+        /*
+         * If this fails, the COMMIT record may or may not have reached
+         * the disk. Only recovery can tell.
+         */
+        if (wal_sync(manager->wal) != 0) {
+            manager->state = TRANSACTION_FAILED;
+            return -1;
+        }
+    }
+
+    undo_log_clear(&manager->transaction);
+    manager->state = TRANSACTION_COMMITTED;
+    checkpoint_if_due(db);
+
+    return 0;
+}
+
+int transaction_checkpoint(Database *db) {
+    if (db == NULL || db->transactions == NULL ||
+        transaction_is_active(db) ||
+        transaction_state(db) == TRANSACTION_FAILED) {
         return -1;
     }
 
-    undo_log_clear(&db->transactions->transaction);
-    db->transactions->state = TRANSACTION_COMMITTED;
+    TransactionManager *manager = db->transactions;
 
-    return 0;
+    /*
+     * After a failed sync, the operating system may report success for
+     * the next one although data is missing. The log then remains the
+     * only reliable copy and must not be erased.
+     */
+    if (manager->checkpoint_failed || pager_flush(&db->pager) != 0) {
+        return -1;
+    }
+
+    if (disk_sync(fileno(db->pager.file)) != 0) {
+        manager->checkpoint_failed = 1;
+        return -1;
+    }
+
+    return wal_reset(manager->wal);
+}
+
+void transaction_set_checkpoint_size(Database *db, uint64_t bytes) {
+    db->transactions->checkpoint_size = bytes;
 }
 
 int transaction_rollback(Database *db) {
@@ -317,6 +542,7 @@ int transaction_rollback(Database *db) {
 
     undo_log_clear(&manager->transaction);
     manager->state = TRANSACTION_ABORTED;
+    checkpoint_if_due(db);
 
     return 0;
 }
@@ -358,7 +584,9 @@ int transaction_end_statement(Database *db) {
 
         if (image->page_id < transaction->page_count &&
             !undo_log_contains(transaction, image->page_id)) {
-            undo_log_add(transaction, image->page_id, image->data);
+            undo_log_add(
+                transaction, image->page_id, image->data, image->logged
+            );
             image->data = NULL;
         }
     }

@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "database.h"
+#include "disk.h"
 #include "slotted_page.h"
 #include "btree.h"
 
@@ -802,6 +803,9 @@ static int test_btree_internal_root_split(void) {
 }
 
 int main(void) {
+    /* Many commits; surviving a power failure is not tested here. */
+    disk_set_observer(disk_skip_syncs, NULL);
+
 
     Database db;
     uint32_t page_id;

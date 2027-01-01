@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "database.h"
+#include "disk.h"
 #include "lock.h"
 #include "session.h"
 #include "tokenizer.h"
@@ -410,6 +411,9 @@ static void test_file_lock(void) {
 }
 
 int main(void) {
+    /* Many commits; surviving a power failure is not tested here. */
+    disk_set_observer(disk_skip_syncs, NULL);
+
     remove(TEST_DB);
     CHECK(database_create(&db, TEST_DB) == 0);
 

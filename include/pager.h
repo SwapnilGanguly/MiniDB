@@ -17,6 +17,19 @@ typedef int (*PageChangeCallback)(
 );
 
 /*
+ * Called just before a modified page is written to the database file.
+ * A nonzero return value prevents the write.
+ */
+typedef int (*PageWriteBackCallback)(void *context, uint32_t page_id);
+
+/* What the buffer pool needs to access the file. */
+typedef struct {
+    int fd;
+    PageWriteBackCallback before_write_back; /* May be NULL */
+    void *context;
+} PageStore;
+
+/*
  * Represents the storage interface for a database.
  *
  * All page access goes through the buffer pool. Changes reach the file
@@ -25,6 +38,7 @@ typedef int (*PageChangeCallback)(
 typedef struct {
     FILE *file;
     BufferPool *pool;
+    PageStore *store;
     uint32_t page_count;
 
     /* First page of the free-page list, or 0 when the list is empty. */
@@ -42,7 +56,13 @@ typedef struct {
 int pager_set_pool_size(Pager *pager, size_t frame_count);
 
 /*
- * Writes all modified pages to the database file.
+ * Frees the buffer pool without writing modified pages.
+ */
+void pager_destroy_pool(Pager *pager);
+
+/*
+ * Writes all modified pages to the database file. They are not durable
+ * until the file is synced.
  */
 int pager_flush(Pager *pager);
 

@@ -9,6 +9,7 @@
 #include "btree.h"
 #include "catalog.h"
 #include "database.h"
+#include "disk.h"
 #include "execution.h"
 #include "tokenizer.h"
 #include "transaction.h"
@@ -118,13 +119,9 @@ static void check_unchanged(const Snapshot *before) {
 
 /* ------------------------------------------------------------------ */
 
-/*
- * Copy the database file as it is on disk right now and open the copy.
- * The original cannot be opened twice.
- */
-static void open_copy(Database *copy) {
-    FILE *source = fopen(TEST_DB, "rb");
-    FILE *target = fopen(COPY_DB, "wb");
+static void copy_file(const char *from, const char *to) {
+    FILE *source = fopen(from, "rb");
+    FILE *target = fopen(to, "wb");
     char buffer[4096];
     size_t length;
 
@@ -135,6 +132,15 @@ static void open_copy(Database *copy) {
     }
 
     CHECK(fclose(source) == 0 && fclose(target) == 0);
+}
+
+/*
+ * Copy the database and its log as they are on disk right now and open
+ * the copy. This is what a restart after a crash would find.
+ */
+static void open_copy(Database *copy) {
+    copy_file(TEST_DB, COPY_DB);
+    copy_file(TEST_DB "-wal", COPY_DB "-wal");
     CHECK(database_open(copy, COPY_DB) == 0);
 }
 
@@ -164,7 +170,7 @@ static void test_commit_and_rollback(void) {
     /* A transaction sees its own changes... */
     CHECK(totals_of(&db, "t").sum == 31);
 
-    /* ...but they are not in the file before COMMIT. */
+    /* ...but they do not survive a crash before COMMIT. */
     Database other;
     open_copy(&other);
     CHECK(totals_of(&other, "t").sum == 10);
@@ -358,38 +364,36 @@ static void test_statement_atomicity(void) {
     printf("PASS: Statements are atomic at every failure point\n");
 }
 
-static int failing_write(
+/* Fails one kind of operation on the log, but not on the database. */
+static int failing_operation;
+
+static int fail_wal_operation(
     void *context,
-    uint32_t page_id,
-    const unsigned char *data
+    DiskOperation operation,
+    int fd,
+    uint64_t offset,
+    const void *data,
+    size_t length
 ) {
     (void)context;
-    (void)page_id;
+    (void)offset;
     (void)data;
+    (void)length;
 
-    return -1;
-}
+    if ((int)operation == failing_operation &&
+        fd != fileno(db.pager.file)) {
+        return -1;
+    }
 
-static int memory_read(
-    void *context,
-    uint32_t page_id,
-    unsigned char *data
-) {
-    return pager_read_page(context, page_id, data);
+    return operation == DISK_SYNC;
 }
 
 static void test_failed_commit(void) {
     Totals before = totals_of(&db, "t");
 
-    /*
-     * Put a pool on top of the real one whose writes always fail, so
-     * that COMMIT cannot succeed.
-     */
-    Pager real = db.pager;
-    BufferPool *broken =
-        buffer_pool_create(64, memory_read, failing_write, &real);
-    CHECK(broken != NULL);
-    db.pager.pool = broken;
+    /* The log cannot be written, for example because the disk is full. */
+    failing_operation = DISK_WRITE;
+    disk_set_observer(fail_wal_operation, NULL);
 
     CHECK(run("INSERT INTO t VALUES (77, 1);") != 0);
     CHECK(transaction_state(&db) == TRANSACTION_ABORTED);
@@ -401,11 +405,27 @@ static void test_failed_commit(void) {
     CHECK(!transaction_is_active(&db));
     CHECK(totals_of(&db, "t").sum == before.sum);
 
-    db.pager.pool = real.pool;
-    buffer_pool_destroy(broken);
+    disk_set_observer(disk_skip_syncs, NULL);
     CHECK(run("INSERT INTO t VALUES (77, 1);") == 0);
     CHECK(totals_of(&db, "t").rows == before.rows + 1);
     printf("PASS: A failed commit is rolled back\n");
+
+    /* The log cannot be synced: nothing may run until reopening. */
+    failing_operation = DISK_SYNC;
+    disk_set_observer(fail_wal_operation, NULL);
+    CHECK(run("INSERT INTO t VALUES (78, 1);") != 0);
+    CHECK(transaction_state(&db) == TRANSACTION_FAILED);
+    CHECK(run("SELECT * FROM t;") != 0);
+    CHECK(run("BEGIN;") != 0);
+    CHECK(database_close(&db) != 0);
+
+    disk_set_observer(disk_skip_syncs, NULL);
+    CHECK(database_open(&db, TEST_DB) == 0);
+    /* The commit was reported as failed, so either outcome is valid. */
+    int rows = totals_of(&db, "t").rows;
+    CHECK(rows == before.rows + 1 || rows == before.rows + 2);
+    check_index("t");
+    printf("PASS: A failed sync stops the database until reopening\n");
 }
 
 /* ------------------------------------------------------------------
@@ -498,6 +518,9 @@ static void test_random_transactions(void) {
 }
 
 int main(void) {
+    /* Many commits; surviving a power failure is not tested here. */
+    disk_set_observer(disk_skip_syncs, NULL);
+
     remove(TEST_DB);
     CHECK(database_create(&db, TEST_DB) == 0);
 

@@ -14,6 +14,7 @@
 #include "parser.h"
 #include "session.h"
 #include "tokenizer.h"
+#include "wal.h"
 
 #define DEFAULT_DATABASE_FILE "data/minidb.db"
 #define MAX_TOKENS 256
@@ -177,6 +178,7 @@ static void print_stats(const Database *db) {
     printf("Evictions:       %" PRIu64 "\n", stats.evictions);
     printf("Pages read:      %" PRIu64 "\n", stats.disk_reads);
     printf("Pages written:   %" PRIu64 "\n", stats.disk_writes);
+    printf("Log size:        %" PRIu64 " bytes\n", wal_size(db->wal));
 }
 
 /* Runs a command that starts with a dot. Returns -1 on failure. */
@@ -343,6 +345,12 @@ int main(int argc, char **argv) {
     if (interactive) {
         printf("Database %s: %s\nType .help for help.\n\n",
                exists ? "opened" : "created", filename);
+    }
+
+    if (db.recovery.committed + db.recovery.undone > 0) {
+        fprintf(stderr, "MiniDB was not closed properly. "
+                        "Committed transactions restored: %" PRIu64 "\n",
+                db.recovery.committed);
     }
 
     Session session;
