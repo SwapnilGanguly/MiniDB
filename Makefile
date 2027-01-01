@@ -60,6 +60,9 @@ $(addprefix run-,$(TESTS)): run-test_%: $(BUILD_DIR)/test_%
 		cat test_$*.log; echo "FAIL  test_$*"; exit 1; \
 	fi
 
+# This test starts the minidb program itself
+run-test_integration: $(TARGET)
+
 # Run every test with AddressSanitizer and UndefinedBehaviorSanitizer
 sanitize:
 	$(MAKE) test BUILD_DIR=build/sanitize CFLAGS="$(CFLAGS) $(SANITIZE_FLAGS)"

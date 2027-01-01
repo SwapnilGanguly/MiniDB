@@ -379,6 +379,14 @@ static int scan_table(
             uint16_t length;
             SQLValue values[SQL_MAX_COLUMNS];
 
+            /* Keys out of order would make the scan go in circles. */
+            if (keys[i] < next_key || (i > 0 && keys[i] <= keys[i - 1])) {
+                return execution_error(
+                    "The index of table '%s' is damaged.",
+                    table->schema.table_name
+                );
+            }
+
             if (heap_read(
                     table->db, locations[i], record,
                     sizeof(record), &length) != 0 ||

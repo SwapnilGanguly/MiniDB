@@ -110,8 +110,12 @@ static int find_directory_entry(
         return -1;
     }
 
+    /* A chain longer than the file is a cycle in a damaged file. */
+    uint32_t visited = 0;
+
     while (page_id != 0) {
-        if (read_directory_page(db, page_id, directory) != 0) {
+        if (visited++ >= db->pager.page_count ||
+            read_directory_page(db, page_id, directory) != 0) {
             return -1;
         }
 
@@ -169,9 +173,11 @@ int heap_insert(
 
     unsigned char directory[MINIDB_PAGE_SIZE];
     SlottedPage page;
+    uint32_t visited = 0;
 
     while (1) {
-        if (read_directory_page(db, directory_page_id, directory) != 0) {
+        if (visited++ >= db->pager.page_count ||
+            read_directory_page(db, directory_page_id, directory) != 0) {
             return -1;
         }
 

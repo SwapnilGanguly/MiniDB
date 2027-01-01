@@ -147,6 +147,14 @@ int catalog_initialize(Database *db) {
     return 0;
 }
 
+/*
+ * Call once per page while following a chain of catalog pages. A chain
+ * longer than the file must contain a cycle, so the file is damaged.
+ */
+static int link_cycle(const Database *db, uint32_t *visited) {
+    return (*visited)++ >= db->pager.page_count;
+}
+
 /* ============================================================
  * FIND TABLE
  * ============================================================ */
@@ -166,8 +174,11 @@ int catalog_find_table(
 
     uint32_t current_page_id = db->catalog_root_page_id;
 
+    uint32_t visited = 0;
+
     while (current_page_id != 0) {
-        if (current_page_id >= db->pager.page_count) {
+        if (current_page_id >= db->pager.page_count ||
+            link_cycle(db, &visited)) {
             return -1;
         }
 
@@ -299,6 +310,10 @@ int catalog_get_schema(
         SQL_MAX_NAME_LENGTH
     );
 
+    if (schema->table_name[SQL_MAX_NAME_LENGTH - 1] != '\0') {
+        return -1;
+    }
+
     schema->column_count = column_count;
 
     for (uint32_t i = 0; i < column_count; i++) {
@@ -318,7 +333,9 @@ int catalog_get_schema(
         uint8_t primary =
             column[SCHEMA_COLUMN_PRIMARY_OFFSET];
 
-        if (type > COLUMN_TYPE_TEXT || primary > 1) {
+        /* A name without a terminator would be read past its end. */
+        if (type > COLUMN_TYPE_TEXT || primary > 1 ||
+            schema->columns[i].name[SQL_MAX_NAME_LENGTH - 1] != '\0') {
             return -1;
         }
 
@@ -492,11 +509,13 @@ int catalog_create_table(
      * -------------------------------------------------------- */
 
     uint32_t current_page_id = db->catalog_root_page_id;
+    uint32_t visited = 0;
 
     while (1) {
         unsigned char page[MINIDB_PAGE_SIZE];
 
-        if (pager_read_page(
+        if (link_cycle(db, &visited) ||
+            pager_read_page(
                 &db->pager,
                 current_page_id,
                 page
@@ -641,10 +660,13 @@ int catalog_update_table_root(
 
     uint32_t page_id = db->catalog_root_page_id;
 
+    uint32_t visited = 0;
+
     while (page_id != 0) {
         unsigned char page[MINIDB_PAGE_SIZE];
 
-        if (read_catalog_page(db, page_id, page) != 0) {
+        if (link_cycle(db, &visited) ||
+            read_catalog_page(db, page_id, page) != 0) {
             return -1;
         }
 
@@ -690,10 +712,13 @@ int catalog_list_tables(
 
     uint32_t page_id = db->catalog_root_page_id;
 
+    uint32_t visited = 0;
+
     while (page_id != 0) {
         unsigned char page[MINIDB_PAGE_SIZE];
 
-        if (read_catalog_page(db, page_id, page) != 0) {
+        if (link_cycle(db, &visited) ||
+            read_catalog_page(db, page_id, page) != 0) {
             return -1;
         }
 

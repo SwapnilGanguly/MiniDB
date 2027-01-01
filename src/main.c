@@ -257,11 +257,23 @@ static size_t run_shell(Session *session, int interactive) {
             fflush(stdout);
         }
 
-        if (getline(&line, &line_capacity, stdin) < 0) {
+        ssize_t length = getline(&line, &line_capacity, stdin);
+
+        if (length < 0) {
             if (interactive) {
                 printf("\n");
             }
             break;
+        }
+
+        /* A NUL byte would hide the rest of the line. */
+        if (strlen(line) != (size_t)length) {
+            fflush(stdout);
+            fprintf(stderr, "Error: The input contains a NUL byte; "
+                            "the statement was ignored.\n");
+            buffer_clear(&buffer);
+            failures++;
+            continue;
         }
 
         /* Commands are recognized only between statements. */
